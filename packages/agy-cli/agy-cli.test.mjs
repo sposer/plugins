@@ -22,6 +22,7 @@ for (const [name, mocks] of [
   ["login.mjs", true],
   ["oauth.mjs", false],
   ["catalog.mjs", false],
+  ["default-agent.mjs", false],
   ["tool-budget.mjs", false],
   ["tool-schema.mjs", false],
   ["tui-routing.mjs", false],

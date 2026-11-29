@@ -20,6 +20,8 @@
     "login.mjs",
     "oauth.mjs",
     "mcp-server.mjs",
+    "default-agent.mjs",
+    "tool-gate.mjs",
     "tool-schema.mjs", "tool-budget.mjs",
     "usage.mjs",
     "model-ids.mjs",

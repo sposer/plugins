@@ -12,7 +12,7 @@ Model eligibility is decided by agy and Google.
 
 - The plugin host must run Linux and provide util-linux `script` at
   `/usr/bin/script`. Clients do not have to run on Linux.
-- The Antigravity CLI (`agy`). The native TUI was verified with agy 1.5.18 in
+- The Antigravity CLI (`agy`). The native TUI was verified with agy 1.5.20 in
   an isolated environment.
 - Magpie 0.1.4246 or later.
 
@@ -108,16 +108,24 @@ back off for 10 minutes at first, doubling up to six hours.
   and drops format, private-use and unassigned characters, among others,
   before the model sees it. The terminal uses a
   separate home and working directory, without loading your usual settings or
-  MCP configuration. The plugin cleans up the process when the turn ends, and
-  the temporary directory of any conversation it does not keep. Control
-  characters in the history reach the editor as Unicode control pictures such
-  as `␛`, as plain text.
+  MCP configuration. Sessions run on agy's default agent, because from agy
+  1.5.17 a custom agent's session counts about four times the quota; the
+  plugin writes `AGENTS.md` instructions into the working directory and
+  excludes agy's bundled skills. The plugin cleans up the process when the
+  turn ends, and the temporary directory of any conversation it does not keep.
+  Control characters in the history reach the editor as Unicode control
+  pictures such as `␛`, as plain text.
 - **Tools**: A private MCP connection forwards agy's native tool calls to the
   client for execution. agy sends calls one at a time. Each matching
   `tool_result` continues the same native turn. If a tool returns an image,
   the plugin starts a new native turn with the actual result and attachment.
   A result whose native turn has ended, given up its slot or belongs to
-  another session also replays with the history in a new native turn.
+  another session also replays with the history in a new native turn. agy's
+  own tools (commands, files, subagents, questions to the terminal user and
+  others) stay in the model's tool list, so every model request carries their
+  declarations; the session's PreToolUse hook refuses each such call before it
+  runs, and the model goes on in the same turn. A text-only turn refuses every
+  tool call.
 - **Usage**: Each response reports the input, output and cache-read tokens of
   the native steps completed since the previous response; a response with no
   new step reports zero. agy records no cache-write count, so
@@ -195,6 +203,11 @@ extract the text another way.
 - **HTTP 502 “transcript did not match”**: agy recorded a different request
   from the one submitted. The `transcript` field of the `turn_end` line gives
   where they part and the code point on each side, without either text.
+- **HTTP 502 “requested an unapproved tool”**: A call of agy's own tools
+  reached the next step without the session's hook refusing it, so it may have
+  run. The plugin reads the hook's effect and the transcript as agy 1.5.20
+  records them; if this appears with another agy version, check it with 1.5.20
+  first.
 - **HTTP 504**: The message tells apart agy not becoming ready, not accepting
   the prompt and a turn with no progress. The `turn_end` line of
   `[agy-bridge]` on stderr gives the `reason`, `phase` and per-phase times.

@@ -25,6 +25,7 @@ magpie-community/plugins（plugins#785），以 MIT 协议发布。**与上游�
 | PR #8 基线（代码底稿） | `gitxm/opencode-antigravity-bridge@acb8d84c5136d18889d7d4b91f119117b57abb74` | 分支 `fix/windows-bg-updater-popup`，父提交为上游 `7e13b12`；包含 `platform.mjs`、Windows 无弹窗修复与多步用量结算 |
 | 本机补丁（`index.mjs`） | `index.mjs.patched`，md5 `38aa8d42f3e76a2536d11be63b5807a5` | 基于上游 `212179f` 的本机补丁版 |
 | 本机补丁（`usage.mjs`） | `usage.mjs.patched`，md5 `df212a2c934ffd4a38d7f3ef95271c5d` | 基于上游 `7e13b12` 的本机补丁版 |
+| 社区主干（默认 agent） | `magpie-community/plugins@d6656a0`（agy-cli 0.1.172） | `default-agent.mjs` 与 `tool-gate.mjs` 的底稿，见第 8 节 |
 
 首次并入时以 PR #8（`acb8d84`）为底。本机补丁中 `acb8d84` 没有的修复，按下面的
 A1–A16、U1–U6 逐项并入。两边都有、且 `acb8d84` 写法更新的部分（多步用量结算、
@@ -87,3 +88,14 @@ A1–A16、U1–U6 逐项并入。两边都有、且 `acb8d84` 写法更新的�
 3. **切换顺序**：先安装新包，确认新 provider 能返回 200，再逐个改模型名；旧包最后移除。
 
 原生 TUI 不续接旧包的本地进程或会话记录；本包只续接自己在当前进程内保留的原生会话，其余新用户回合使用请求所带的历史。
+## 8. 默认 agent 文件（D1–D3）
+
+agy 自 1.5.17 起对自定义 agent 的会话按约 4 倍额度计费，本包因此让 TUI 与 `/usage`
+都在默认 agent 上运行，删除了 `magpie-tui-bridge`、`magpie-usage` 两个自定义 agent。
+取舍记录在仓库的 `docs/decisions/005-run-agy-on-its-default-agent.md`。
+
+| 编号 | 内容 |
+|---|---|
+| D1 | `tool-gate.mjs` 取自 `d6656a0`，只改了一行注释：PreToolUse 钩子按名单放行（支持尾部 `*` 前缀），其余调用与无法解析的输入一律拒绝 |
+| D2 | `default-agent.mjs` 取自 `d6656a0`，写会话目录的 `AGENTS.md`、`.agents/skills.json` 与 `.agents/hooks.json`，Windows 上另写 `.agents/tool-gate.cmd`。省去了内容不变时跳过写入的改名写法、旧 agent 目录清理和放行 agy 全部工具的选项 |
+| D3 | 桥接回合只放行客户端工具 `mcp_bridge_<名称>`，纯文本回合与 `/usage` 一律拒绝；TUI 转录接受钩子拒绝与参数校验失败的记录，未被拒绝的 agy 自带工具调用仍返回 HTTP 502 |

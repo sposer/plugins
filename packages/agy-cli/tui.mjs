@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { terminalCredential, tokenFile } from "./account.mjs"
+import { writeDefaultAgentFiles } from "./default-agent.mjs"
 import { processExists } from "./proc.mjs"
 import { prepareTuiInput } from "./tui-input.mjs"
 
@@ -28,7 +29,10 @@ const SUBMIT_TIMEOUT = 30_000
 const DEVICE_QUERY = /\x1b\[0?c/g
 const DEVICE_ANSWER = "\x1b[?62;c"
 const BRIDGE_SERVER = "bridge"
-const BRIDGE_AGENT = "magpie-tui-bridge"
+const BRIDGE_INSTRUCTIONS = "Use only the client MCP tools for tool calls."
+const TEXT_INSTRUCTIONS = "Answer in text. Every tool is turned off in this session."
+// How AGY 1.5.20 records a call that the session's hook (tool-gate.mjs) denied.
+const HOOK_DENIED = "tool call denied by pre-tool hook: "
 const MCP_SERVER_PATH = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url))
 const bridgeModelName = name => `mcp_${BRIDGE_SERVER}_${name}`
 // Local action namespaces in https://antigravity.google/docs/permissions?tab=cli.
@@ -106,7 +110,8 @@ async function setup(root, env, mcp, toolNames) {
   // --settings in 1.5.18 does not accept strictMode. Trust only the empty
   // workspace created above; trusting it does not override the explicit denies.
   const bridge = toolNames.length > 0
-  const config = path.join(path.dirname(cli), "config")
+  const geminiDir = path.dirname(cli)
+  const config = path.join(geminiDir, "config")
   await write(path.join(cli, "settings.json"), {
     strictMode: true,
     trustedWorkspaces: [cwd],
@@ -116,12 +121,17 @@ async function setup(root, env, mcp, toolNames) {
       deny: bridge ? DENY_LOCAL : [...DENY_LOCAL, "mcp(*)"],
     },
   })
+  // The default agent also offers AGY's own tools; the hook denies every call
+  // but the client's, including those no permission covers, such as subagents
+  // and questions to the terminal user.
+  await writeDefaultAgentFiles(cwd, {
+    instructions: bridge ? BRIDGE_INSTRUCTIONS : TEXT_INSTRUCTIONS,
+    allowed: toolNames.map(bridgeModelName),
+    geminiDir,
+  })
   if (bridge) {
     // Use the same stdio configuration written by `agy mcp add` in the private HOME.
-    // The agent adds no local tools and inherits only this private MCP catalog.
-    const agent = path.join(cwd, ".agents", "agents", BRIDGE_AGENT)
     await fs.mkdir(config, { recursive: true, mode: 0o700 })
-    await fs.mkdir(agent, { recursive: true, mode: 0o700 })
     await write(path.join(config, "mcp_config.json"), { mcpServers: {
       [BRIDGE_SERVER]: {
         command: process.execPath,
@@ -129,20 +139,6 @@ async function setup(root, env, mcp, toolNames) {
         env: { AGY_BRIDGE_CONTROL_PORT: String(mcp.port), AGY_BRIDGE_TOKEN: mcp.token },
       },
     } })
-    await fs.writeFile(path.join(agent, "agent.md"), [
-      "---",
-      `name: ${BRIDGE_AGENT}`,
-      "description: Bridges only client-declared tools",
-      "mainAgent: true",
-      "subagent: false",
-      "tools: []",
-      "inheritMcp: true",
-      "inheritCustomizations: false",
-      "excludeDefaultComponents: true",
-      "---",
-      "Use only the client MCP tools for tool calls.",
-      "",
-    ].join("\n"), { mode: 0o600 })
   } else {
     await fs.rm(path.join(config, "mcp_config.json"), { force: true })
   }
@@ -226,6 +222,8 @@ class Transcript {
   #allowedToolCalls
   #onToolThinking
   #thinkingThrough = 0
+  // Calls of AGY's own tools that AGY has not yet recorded as refused.
+  #refusing = 0
   #reply
   #earlier
   #passed
@@ -248,6 +246,7 @@ class Transcript {
     this.#decoder = new StringDecoder("utf8")
     this.#carry = ""
     this.#reply = undefined
+    this.#refusing = 0
     this.#passed = 0
     this.submitted = false
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, steps: 0, toolCalls: 0 }
@@ -312,10 +311,20 @@ class Transcript {
       return
     }
     if (!this.submitted) return
+    // AGY fails a call of its own tools before it runs, by the session's hook
+    // or its own argument check, and the model goes on in the same turn.
+    if (this.#refusing && row.type === "GENERIC" && typeof row.error === "string" &&
+        (row.status === "ERROR" && row.error.startsWith(HOOK_DENIED) ||
+         row.status === "INVALID" && row.error.startsWith("invalid arguments"))) {
+      this.#refusing--
+      return
+    }
     if (row.error || /^(?:ERROR|FAILED|INVALID|CANCEL(?:L?ED)|ABORTED)$/.test(row.status) || row.type === "ERROR") {
       throw tuiError("the native TUI turn failed")
     }
     const planner = row.type === "PLANNER_RESPONSE" && row.source === "MODEL" && row.status === "DONE"
+    // A call of AGY's own tools that was not refused before the next step may have run.
+    if (planner && this.#refusing) throw tuiError("the native TUI requested an unapproved tool")
     if (planner) {
       // Every completed planner step carries the tokens of its own model call.
       this.usage.inputTokens += tokens(row, "input_tokens")
@@ -324,19 +333,19 @@ class Transcript {
       this.usage.steps++
     }
     if (row.tool_calls?.length) {
-      if (!this.#allowedToolCalls.size) throw tuiError("the native TUI requested a tool in text-only mode")
-      if (!planner || !Array.isArray(row.tool_calls) || !row.tool_calls.every(call => this.#allowedToolCalls.has(call?.name))) {
-        throw tuiError("the native TUI requested an unapproved tool")
-      }
+      if (!planner || !Array.isArray(row.tool_calls)) throw tuiError("the native TUI requested an unapproved tool")
+      const clientCalls = row.tool_calls.filter(call => this.#allowedToolCalls.has(call?.name)).length
+      this.#refusing += row.tool_calls.length - clientCalls
+      // DONE refers to the planner step, not the turn. The MCP request may still be waiting.
+      this.#reply = undefined
+      if (!clientCalls) return
       // One step's thinking belongs to its first call, even when AGY sends several.
       const firstCall = this.usage.toolCalls + 1
-      this.usage.toolCalls += row.tool_calls.length
+      this.usage.toolCalls += clientCalls
       if (firstCall > this.#thinkingThrough) {
         this.#thinkingThrough = firstCall
         if (typeof row.thinking === "string" && row.thinking) this.#onToolThinking?.(row.thinking)
       }
-      // DONE refers to the planner step, not the turn. The MCP request may still be waiting.
-      this.#reply = undefined
       return
     }
     if (!planner || typeof row.content !== "string" || !row.content.trim()) return
@@ -351,12 +360,11 @@ class Transcript {
   }
 }
 
-function launch(agyPath, model, effort, local, pidFile, bridge, conversation) {
+function launch(agyPath, model, effort, local, pidFile, conversation) {
   // decision: use native default mode with explicit denies; not plan because
   // agy rewrites the prompt as /plan and injects planning/artifact instructions.
   const args = [agyPath, "--model", model, "--log-file", "/dev/null"]
   if (conversation) args.push("--conversation", conversation)
-  if (bridge) args.push("--agent", BRIDGE_AGENT)
   if (effort) args.push("--effort", effort)
   // util-linux script creates a second session whose leader is its command
   // shell. exec preserves that PID and lets cleanup signal the entire PTY group.
@@ -463,7 +471,7 @@ export async function runTui(agyPath, {
     local.env = input.env
     const pidFile = path.join(scratch, "pty.pid")
     check()
-    child = launch(path.resolve(agyPath), model, effort, local, pidFile, toolNames.length > 0, resume?.id)
+    child = launch(path.resolve(agyPath), model, effort, local, pidFile, resume?.id)
     closed = new Promise(resolve => child.once("close", resolve))
     child.once("error", () => { problem ||= tuiError("could not launch the native TUI or util-linux script", 503); abort() })
     child.once("close", () => { problem ||= tuiError("the native TUI exited before a complete turn"); abort() })

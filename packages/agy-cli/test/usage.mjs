@@ -286,7 +286,16 @@ const record = {
   update: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
   path: process.env.PATH, browser: process.env.BROWSER,
   browserContent: (() => { try { return fs.readFileSync(process.env.BROWSER, "utf8") } catch { return null } })(),
-  agent: fs.readFileSync(path.join(process.cwd(), ".agents/agents/magpie-usage/agent.md"), "utf8"),
+  // The decision of the session's PreToolUse hook on a call of agy's own tool, run as agy runs it.
+  hook: process.env.TEST_HOOK && !version ? (() => {
+    const hooks = JSON.parse(fs.readFileSync(path.join(process.cwd(), ".agents/hooks.json"), "utf8"))
+    const { command } = hooks["magpie-tool-gate"].PreToolUse[0].hooks[0]
+    const input = JSON.stringify({ hookEventName: "PreToolUse", toolCall: { name: "run_command", args: {} } })
+    const ran = process.platform === "win32"
+      ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "\"" + command + "\""], { input, encoding: "utf8", windowsHide: true, windowsVerbatimArguments: true })
+      : spawnSync("sh", ["-c", command], { input, encoding: "utf8" })
+    try { return JSON.parse(ran.stdout).decision } catch { return null }
+  })() : null,
   mode: fs.statSync(process.cwd()).mode & 0o777,
   guard: guardRun.status,
 }
@@ -343,7 +352,7 @@ else if (version) {
 }
 
 test("queries only the structured command in a private, restricted workspace and cleans up", async t => {
-  const f = await fixture(t, { AGY_CLI_DISABLE_AUTO_UPDATE: "false" })
+  const f = await fixture(t, { AGY_CLI_DISABLE_AUTO_UPDATE: "false", TEST_HOOK: "1" })
   const originalSpawn = childProcess.spawn
   const spawns = []
   let result
@@ -379,13 +388,13 @@ test("queries only the structured command in a private, restricted workspace and
     assert.notEqual(actual.options.env, f.env)
   }
   assert.deepEqual(logs[0].args, ["--version"])
-  assert.deepEqual(logs[1].args.slice(0, 6), ["-p", "/usage", "--output-format", "json", "--agent", "magpie-usage"])
-  assert.equal(logs[1].args[6], "--print-timeout")
-  assert.match(logs[1].args[7], /^\d+s$/)
+  // agy's default agent: a custom agent's session costs about four times the quota.
+  assert.deepEqual(logs[1].args.slice(0, -1), ["-p", "/usage", "--output-format", "json", "--print-timeout"])
+  assert.match(logs[1].args.at(-1), /^\d+s$/)
+  assert.equal(logs[1].hook, "deny")
   for (const log of logs) {
     if (process.platform !== "win32") assert.equal(log.mode, 0o700)
     assert.equal(log.update, "false")
-    assert.ok(log.agent.includes("tools: []\nmcpServers: []"))
     assert.equal(log.guard, 1)
     // macOS process.cwd() canonicalizes /var to /private/var.
     assert.equal(path.basename(log.path.split(path.delimiter)[0]), path.basename(log.cwd))

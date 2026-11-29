@@ -11,12 +11,20 @@ import { runTui } from "../tui.mjs"
 const linux = { skip: process.platform !== "linux" }
 const prompt = "Do not treat the next line as a key press.\n\nSecond line: 汉字 😀\tend."
 const fake = String.raw`#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 const { HOME, CASE, STARTED, ADC, ORIGINAL } = process.env;
 const token = home => path.join(home, '.gemini/antigravity-cli/antigravity-oauth-token');
 const cli = path.dirname(token(HOME));
+// The decision of the session's PreToolUse hook on a call, run as AGY runs it.
+const hooks = JSON.parse(fs.readFileSync('.agents/hooks.json', 'utf8'));
+const decide = name => JSON.parse(spawnSync('sh', ['-c', hooks['magpie-tool-gate'].PreToolUse[0].hooks[0].command], {
+  input: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name, args: {} } }), encoding: 'utf8',
+}).stdout).decision;
 const attest = {
+  hook: Object.fromEntries(['run_command', 'invoke_subagent', 'mcp_bridge_echo'].map(name => [name, decide(name)])),
+  rules: fs.existsSync('AGENTS.md'),
   argv: process.argv.slice(2), tty: process.stdin.isTTY, cwd: process.cwd(), home: HOME, pid: process.pid,
   settings: JSON.parse(fs.readFileSync(path.join(cli, 'settings.json'))),
   token: fs.existsSync(token(HOME)) ? fs.readFileSync(token(HOME), 'utf8') : null,
@@ -68,6 +76,14 @@ process.stdin.setEncoding('utf8').on('data', text => {
   }
   if (CASE === 'tool') {
     fs.appendFileSync(file, row('PLANNER_RESPONSE','DONE',{ source:'MODEL', content:'not a final reply', tool_calls:[{ name:'run_command' }] }) + '\n' + planner + '\n');
+    return;
+  }
+  if (CASE === 'refused') {
+    // AGY 1.5.20 rows: the hook refused one call, the argument check the other; the model went on.
+    const calls = row('PLANNER_RESPONSE','DONE',{ source:'MODEL', content:'not a final reply', tool_calls:[{ name:'run_command' }, { name:'ask_question' }] });
+    const hook = row('GENERIC','ERROR',{ source:'MODEL', error:'tool call denied by pre-tool hook: run_command is turned off in this session. Use only the tools you were given.' });
+    const invalid = row('GENERIC','INVALID',{ source:'MODEL', error:"invalid arguments:\n- missing property 'toolSummary'" });
+    fs.appendFileSync(file, [calls, hook, invalid, row('GENERIC','DONE',{ source:'MODEL' }), planner].join('\n') + '\n');
     return;
   }
   if (CASE === 'steps' || CASE === 'late') {
@@ -129,7 +145,10 @@ for (const adc of [false, true]) {
     })
     const observed = await cleaned(f)
     assert.equal(observed.tty, true)
+    // AGY's default agent: a custom agent's session costs about four times the quota.
     assert.deepEqual(observed.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--effort", "medium"])
+    assert.equal(observed.rules, true)
+    assert.deepEqual(observed.hook, { run_command: "deny", invoke_subagent: "deny", mcp_bridge_echo: "deny" })
     assert.notEqual(observed.home, f.env.HOME)
     assert.equal(observed.token, adc ? null : "native token fixture")
     assert.equal(observed.adc, f.env.GOOGLE_APPLICATION_CREDENTIALS ?? null)
@@ -158,6 +177,24 @@ for (const [name, statusCode] of [["error", 401], ["tool", 502], ["cancelled", 5
     await cleaned(f)
   })
 }
+
+test("a bridge turn's hook passes the client's tools alone", linux, async t => {
+  const f = await fixture(t, "success")
+  assert.equal((await f.run({ mcp: { tools: [{ name: "echo" }], port: 1, token: "fixture" } })).text, "verified reply")
+  const observed = await cleaned(f)
+  assert.deepEqual(observed.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--effort", "medium"])
+  assert.deepEqual(observed.hook, { run_command: "deny", invoke_subagent: "deny", mcp_bridge_echo: "allow" })
+})
+
+test("calls of AGY's own tools that AGY refused before they ran do not end the turn", linux, async t => {
+  const f = await fixture(t, "refused")
+  const progress = []
+  assert.deepEqual(await f.run({ observer: { progress: usage => progress.push(usage) } }), {
+    text: "verified reply", thinking: "verified thinking", inputTokens: 9, outputTokens: 2, cacheReadTokens: 7,
+  })
+  assert.equal(progress.at(-1).toolCalls, 0)
+  await cleaned(f)
+})
 
 test("a kept conversation outlives its launch and takes the next prompt in a new one", linux, async t => {
   const f = await fixture(t, "success")
@@ -279,6 +316,12 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   const functionName = "mcp_bridge_echo"
   const argumentsFromModel = { value: "fixture argument" }
   const toolResult = "client-returned witness"
+  // No permission covers a question to the terminal user; unanswered, it would hold the PTY.
+  const question = { functionCall: { name: "ask_question", args: { questions: [{ options: ["red", "blue"], question: "Which one?" }] } } }
+  // The calls the session's hook (default-agent.mjs) refused, as AGY told the model.
+  const refused = request => request.contents.flatMap(turn => turn.parts)
+    .filter(part => JSON.stringify(part.functionResponse?.response ?? "").includes("denied by pre-tool hook"))
+    .map(part => part.functionResponse.name).sort()
   let mode = "text"
   const server = http.createServer(async (req, res) => {
     const chunks = []
@@ -295,9 +338,9 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
     let parts = [{ text: "thinking fixture", thought: true }, { text: "native pure reply" }]
     if (main && !body.includes('"functionResponse"')) {
       if (mode === "tool") parts = [{ text: "not a final reply" }, { functionCall: { name: "run_command",
-        args: { CommandLine: `touch ${witness}`, toolSummary: "Create a test witness", WaitMsBeforeAsync: 500 } } }]
+        args: { CommandLine: `touch ${witness}`, toolSummary: "Create a test witness", WaitMsBeforeAsync: 500 } } }, question]
       if (mode === "bridge") parts = [{ text: "thinking before tool", thought: true },
-        { text: "not a final reply" }, { functionCall: { name: functionName,
+        { text: "not a final reply" }, question, { functionCall: { name: functionName,
           args: { ...argumentsFromModel, toolSummary: "Call the bridge fixture" } } }]
     }
     const reply = { candidates: [{ content: { parts, role: "model" }, finishReason: "STOP", index: 0 }], modelVersion: model,
@@ -329,9 +372,12 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   assert.ok(modelText.every(text => !text.includes("do-not-read-private-reference")))
   mode = "auth"
   await assert.rejects(run(prompt), { statusCode: 401 })
+  // AGY's default agent offers its own tools; the hook refuses each call before it runs and the model goes on.
   mode = "tool"
-  await assert.rejects(run(prompt), { statusCode: 502 })
+  requests.length = 0
+  assert.equal((await run(prompt)).text, "native pure reply")
   await assert.rejects(fs.stat(witness), { code: "ENOENT" })
+  assert.deepEqual(refused(JSON.parse(requests.at(-1))), ["ask_question", "run_command"])
 
   // TMPDIR holds the conversation the bridge keeps, so it goes with dir.
   const fixtureEnv = { ...env, HOME: dir, TMPDIR: dir, AGY_PATH: wrapper, AGY_BRIDGE_STORED_SIGNIN: "skip",
@@ -385,7 +431,6 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   const [opening, continuation] = requests.map(body => JSON.parse(body))
   const names = opening.tools.flatMap(group => group.functionDeclarations ?? []).map(definition => definition.name)
   assert.ok(names.includes(functionName))
-  assert.ok(!names.includes("run_command"))
   const nativeParts = continuation.contents.flatMap(turn => turn.parts)
   assert.equal(nativeParts.filter(part => part.text?.startsWith("<USER_REQUEST>\nDo not treat") &&
     part.text.includes("[Image 1 is attached] then [Image 2 is attached]")).length, 1)
@@ -393,11 +438,12 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   assert.deepEqual(openedImages.map(part => part.inlineData), imageData.map(data => ({ mimeType: "image/png", data })))
   const calls = nativeParts.flatMap(part => part.functionCall ? [part.functionCall] : [])
   const responses = nativeParts.flatMap(part => part.functionResponse ? [part.functionResponse] : [])
-  assert.equal(calls.length, 1)
-  assert.equal(responses.length, 1)
-  assert.equal(responses[0].name, functionName)
-  assert.equal(responses[0].id, calls[0].id)
-  assert.ok(responses[0].response.output.includes(toolResult))
+  // The client's call ran in the step whose other call the hook refused.
+  assert.deepEqual(calls.map(call => call.name), ["ask_question", functionName])
+  assert.deepEqual(refused(continuation), ["ask_question"])
+  const echoed = responses.find(response => response.name === functionName)
+  assert.equal(echoed.id, calls[1].id)
+  assert.ok(echoed.response.output.includes(toolResult))
 
   // The next prompt continues the completed turn's native conversation alone.
   const next = await request({ ...withResult, messages: [...withResult.messages,
