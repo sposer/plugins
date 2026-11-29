@@ -149,6 +149,33 @@ function reportedFailure(screen) {
 
 const tokens = (row, key) => Number.isSafeInteger(row[key]) && row[key] >= 0 ? row[key] : 0
 
+// AGY 1.5.18 and 1.5.19 can expand pasted tabs to four spaces on short inputs.
+const expandTabs = text => text.replaceAll("\t", "    ")
+
+const codePoint = (text, at) => {
+  const code = text.codePointAt(at)
+  return code === undefined ? "end" : `U+${code.toString(16).toUpperCase().padStart(4, "0")}`
+}
+
+// decision: let the recorded request omit non-ASCII characters; not list the
+// characters AGY drops because 1.5.19 drops format, private-use, unassigned and
+// replacement characters by its own Unicode tables, which can differ from this
+// runtime's. ASCII text still matches in order, so a request AGY cut and marked
+// "<truncated N bytes>" does not pass.
+// Returns where the recorded request departs from the submitted one, without either text.
+function departure(expected, actual) {
+  let j = 0
+  for (let i = 0; i < expected.length; i++) {
+    const code = expected.charCodeAt(i)
+    if (code === actual.charCodeAt(j)) j++
+    else if (code < 0x80) {
+      return { expected_chars: expected.length, recorded_chars: actual.length, at: i,
+        expected: codePoint(expected, i), recorded: codePoint(actual, j) }
+    }
+  }
+  return null
+}
+
 // decision: read completed native transcript rows; not PTY repaint bytes
 // because edits and wrapping are not append-only model text. Revisit when AGY
 // exposes reply deltas before step completion (docs/decisions/001-native-agy-tool-routing.md).
@@ -160,8 +187,7 @@ class Transcript {
   #decoder = new StringDecoder("utf8")
   // A partially written last row is not part of the turn yet.
   #carry = ""
-  #requestPrefix
-  #expandedPrefix
+  #request
   #allowedToolCalls
   #onToolThinking
   #thinkingThrough = 0
@@ -170,9 +196,7 @@ class Transcript {
   constructor(brain, prompt, allowedToolCalls, onToolThinking) {
     this.#brain = brain
     this.#onToolThinking = onToolThinking
-    this.#requestPrefix = `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`
-    // In 1.5.18 the TUI can expand pasted tabs to four spaces on short inputs.
-    this.#expandedPrefix = this.#requestPrefix.replaceAll("\t", "    ")
+    this.#request = expandTabs(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`)
     this.#allowedToolCalls = allowedToolCalls
     this.#reset()
   }
@@ -226,12 +250,11 @@ class Transcript {
 
   #row(row) {
     if (row.type === "USER_INPUT") {
-      const content = typeof row.content === "string" ? row.content : ""
-      const matches = content.startsWith(this.#requestPrefix) || (this.#expandedPrefix !== this.#requestPrefix &&
-        content.replaceAll("\t", "    ").startsWith(this.#expandedPrefix))
-      if (this.submitted || row.source !== "USER_EXPLICIT" || row.status !== "DONE" || !matches) {
+      if (this.submitted || row.source !== "USER_EXPLICIT" || row.status !== "DONE") {
         throw tuiError("the native TUI transcript did not match the submitted turn")
       }
+      const detail = departure(this.#request, expandTabs(typeof row.content === "string" ? row.content : ""))
+      if (detail) throw Object.assign(tuiError("the native TUI transcript did not match the submitted turn"), { transcript: detail })
       this.submitted = true
       return
     }

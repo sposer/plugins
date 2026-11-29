@@ -46,6 +46,24 @@ test("control characters in the client history reach the native editor as visibl
   assert.doesNotMatch(prompts[0], /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/)
 })
 
+test("a native prompt over the byte budget is refused for the client to compact, not cut", async t => {
+  const prompts = []
+  const kit = await createBridgeKit({ env: { AGY_BRIDGE_MAX_PROMPT_BYTES: "4096" },
+    runTui: async (_file, { prompt }) => { prompts.push(prompt); return { text: "lemon" } } })
+  t.after(() => kit.dispose())
+  const refused = await kit.request({ ...request, messages: [
+    { role: "user", content: `The test word is lemon. ${"filler ".repeat(1000)}` }, ...request.messages.slice(1),
+  ] })
+  assert.equal(refused.status, 400)
+  const { error } = await refused.json()
+  // Both are what clients match to compact their history and retry.
+  assert.equal(error.code, "context_length_exceeded")
+  assert.match(error.message, /prompt is too long/)
+  assert.deepEqual(prompts, [])
+  assert.equal((await kit.request({ ...request, stream: false })).status, 200)
+  assert.equal(prompts.length, 1)
+})
+
 test("the cached native catalog selects exact model IDs in the PTY command", async t => {
   const launches = []
   const kit = await createBridgeKit({ onTuiLaunch: args => launches.push(args) })

@@ -65,7 +65,7 @@ magpie quota refresh agy-cli --json
 
 ## 原生 TUI
 
-- **回合与隔离**：每个新用户回合启动一个临时 agy 终端，在提示词字节预算内重放历史。终端使用独立主目录和工作目录，不加载原主目录的设置和 MCP 配置。回合结束后清理进程及临时目录。历史中的控制字符以 Unicode 控制图形（如 `␛`）作为普通文字送入编辑器。
+- **回合与隔离**：每个新用户回合启动一个临时 agy 终端，重放完整历史。提示词超过字节预算时返回 HTTP 400（`context_length_exceeded`），由客户端压缩历史后重试，插件不裁剪内容。agy 会去掉提示词首尾空白，并删去格式、私用区、未分配等字符后再交给模型。终端使用独立主目录和工作目录，不加载原主目录的设置和 MCP 配置。回合结束后清理进程及临时目录。历史中的控制字符以 Unicode 控制图形（如 `␛`）作为普通文字送入编辑器。
 - **工具**：插件通过私有 MCP 连接把 agy 的原生调用转给客户端执行。agy 逐个发出调用；每次收到匹配的 `tool_result`，原生回合继续。工具结果包含图片时，插件会将实际结果和图片放进一个新的原生回合。原生回合已结束、已让出名额或属于另一会话时，工具结果同样在新原生回合里随历史重放。
 - **用量**：每个响应报告自上一个响应以来完成的原生步骤的输入、输出和缓存读取 token；没有新步骤的响应报告 0。agy 不记录缓存写入量，`cache_creation_input_tokens` 恒为 0。
 - **图片**：接受内联 base64 的 PNG、JPEG 和 WebP，不接受 GIF 或图片 URL。agy 通过剪贴板入口接收附件，将其放在整段文字后；插件在图片原位置加上序号。
@@ -88,7 +88,7 @@ agy 只读文字和图片。文本文档（纯文本或 base64 的文本、JSON�
 | `AGY_BRIDGE_MAX_PROCS` | 16 | 同时运行的生成回合上限 |
 | `AGY_BRIDGE_TURN_TIMEOUT_MS` | 300000 | 原生回合没有新转录条目的最长时间（毫秒），不含等待工具结果 |
 | `AGY_BRIDGE_TOOL_TIMEOUT_MS` | 1800000 | 原生回合等待单个客户端工具结果的最长时间（毫秒） |
-| `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688（112 KiB） | 重放历史提示词的字节预算 |
+| `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688（112 KiB） | 单个原生提示词的字节上限，超出返回 HTTP 400 `context_length_exceeded`；须低于 agy 1.5.19 自行截断请求的约 192 KiB |
 | `AGY_BRIDGE_THINKING` | 开启 | 设为 `0` 不返回 `thinking` 块；单次请求也可指定 `thinking: { "type": "disabled" }` |
 | `AGY_BRIDGE_EFFORT` | 未设置 | 强制思考等级：`minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
 | `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | 额度查询的总时间预算（毫秒），最高 18000 |
@@ -105,6 +105,8 @@ agy 只读文字和图片。文本文档（纯文本或 base64 的文本、JSON�
 - **无法启动 TUI**：确认插件运行在 Linux 上，且容器或主机的 `/usr/bin/script` 来自 util-linux。
 - **“You do not have a valid license of this product”**：这是 agy 报告的账号资格拒绝。用相同账号核对 `agy models` 的结果。
 - **工具结果返回 HTTP 409**：同一原生回合还有请求在读取时又收到了它的工具结果，通常是客户端在上一个请求结束前重试。等上一个请求结束后再送回结果。
+- **HTTP 400 `context_length_exceeded`**：提示词超过 `AGY_BRIDGE_MAX_PROMPT_BYTES`。压缩历史或开新会话后重试；预算调到 agy 自身截断点以上时，agy 会截断请求，回合随之失败。
+- **HTTP 502 “transcript did not match”**：agy 记录的请求与提交的不一致。`turn_end` 行的 `transcript` 字段给出分歧位置和两侧码点，不含正文。
 - **HTTP 504**：错误信息区分 agy 未就绪、未接收提示词和回合无进展。stderr 中 `[agy-bridge]` 的 `turn_end` 行给出 `reason`、`phase` 和各阶段耗时。
 - **额度显示 “Limits not available” 或报版本错误**：前者表示该窗口没有可测量数据；报告版本过低时请将 agy 更新至 1.1.11 或以上。
 

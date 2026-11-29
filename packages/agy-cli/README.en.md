@@ -95,7 +95,11 @@ back off for 10 minutes at first, doubling up to six hours.
 ## Native TUI
 
 - **Turns and isolation**: Each new user turn starts a temporary agy terminal
-  and replays history within the prompt's byte budget. The terminal uses a
+  and replays the whole history. A prompt over the byte budget returns HTTP 400
+  with `context_length_exceeded` so the client can compact its history and
+  retry; the plugin does not cut it. agy trims the prompt's outer whitespace
+  and drops format, private-use and unassigned characters, among others,
+  before the model sees it. The terminal uses a
   separate home and working directory, without loading your usual settings or
   MCP configuration. The plugin cleans up the process and temporary directory
   when the turn ends. Control characters in the history reach the editor as
@@ -153,7 +157,7 @@ extract the text another way.
 | `AGY_BRIDGE_MAX_PROCS` | 16 | Maximum number of concurrent generation turns |
 | `AGY_BRIDGE_TURN_TIMEOUT_MS` | 300000 | Longest time in milliseconds a native turn may go without a new transcript entry, excluding waits for tool results |
 | `AGY_BRIDGE_TOOL_TIMEOUT_MS` | 1800000 | Longest time in milliseconds a native turn waits for one client tool result |
-| `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | Byte budget for the replayed history prompt |
+| `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | Byte limit for one native prompt; a larger one returns HTTP 400 `context_length_exceeded`. Keep it below the roughly 192 KiB at which agy 1.5.19 cuts a request itself |
 | `AGY_BRIDGE_THINKING` | on | Set to `0` to omit `thinking` blocks; to disable for one request, send `thinking: { "type": "disabled" }` |
 | `AGY_BRIDGE_EFFORT` | unset | Force a thinking level: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | Total time budget for a usage query in milliseconds, capped at 18000 |
@@ -175,6 +179,13 @@ extract the text another way.
 - **A tool result returns HTTP 409**: The native turn received its tool result
   while another request was still reading it, usually a client retry before the
   previous request ended. Send the result again after that request ends.
+- **HTTP 400 `context_length_exceeded`**: The prompt exceeds
+  `AGY_BRIDGE_MAX_PROMPT_BYTES`. Compact the history or start a new
+  conversation. With a budget above agy's own limit, agy cuts the request and
+  the turn fails.
+- **HTTP 502 “transcript did not match”**: agy recorded a different request
+  from the one submitted. The `transcript` field of the `turn_end` line gives
+  where they part and the code point on each side, without either text.
 - **HTTP 504**: The message tells apart agy not becoming ready, not accepting
   the prompt and a turn with no progress. The `turn_end` line of
   `[agy-bridge]` on stderr gives the `reason`, `phase` and per-phase times.

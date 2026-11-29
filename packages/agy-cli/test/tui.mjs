@@ -48,7 +48,12 @@ process.stdin.setEncoding('utf8').on('data', text => {
   const row = (type, status, fields) => JSON.stringify({ type, status, ...fields });
   const planner = row('PLANNER_RESPONSE','DONE',{ source:'MODEL', content:'verified reply', thinking:'verified thinking', input_tokens:9, output_tokens:2, cache_read_tokens:7 });
   fs.writeFileSync(file, planner + '\n'); // an earlier planner is not the submitted turn
-  const echoedPrompt = CASE === 'wrong' ? 'another turn' : CASE === 'expanded-tabs' ? prompt.replaceAll('\t', '    ') : prompt;
+  const echoedPrompt = CASE === 'wrong' ? 'another turn'
+    : CASE === 'expanded-tabs' ? prompt.replaceAll('\t', '    ')
+    // AGY 1.5.19 records the request without format, private-use, unassigned and replacement characters.
+    : CASE === 'dropped' ? prompt.replace(/[\p{Cf}\p{Co}\p{Cn}\uFFFD]/gu, '')
+    : CASE === 'truncated' ? prompt.slice(0, 20) + '\n<truncated 10 bytes>'
+    : prompt;
   const content = '<USER_REQUEST>\n' + echoedPrompt + '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>fixture</ADDITIONAL_METADATA>';
   fs.appendFileSync(file, row('USER_INPUT','DONE',{ source:'USER_EXPLICIT', content }) + '\n');
   if (CASE === 'no-final') return;
@@ -152,6 +157,25 @@ for (const [name, statusCode] of [["error", 401], ["tool", 502], ["cancelled", 5
     await cleaned(f)
   })
 }
+
+test("a recorded request lacking only the non-ASCII characters AGY drops still matches the turn", linux, async t => {
+  const f = await fixture(t, "dropped")
+  const text = "zero\u200bwidth \u2060joiner family 👨\u200d👩 private\ue000 soft\u00adhyphen\ufeff end"
+  assert.equal((await f.run({ prompt: text })).text, "verified reply")
+  await cleaned(f)
+})
+
+test("a request AGY cut and marked truncated is located without echoing either text", linux, async t => {
+  const f = await fixture(t, "truncated")
+  await assert.rejects(f.run(), err => {
+    assert.equal(err.statusCode, 502)
+    // "<USER_REQUEST>\n" and the 20 characters AGY kept.
+    assert.equal(err.transcript.at, 35)
+    assert.doesNotMatch(JSON.stringify(err.transcript), /treat|truncated/)
+    return true
+  })
+  await cleaned(f)
+})
 
 test("each new transcript row restarts the progress bound and adds its step's tokens", linux, async t => {
   const f = await fixture(t, "steps")

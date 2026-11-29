@@ -45,6 +45,8 @@ export function parseTuiInput(prompt, parts) {
     prompt = text.join("")
   }
   if (typeof prompt !== "string") throw inputError("TUI mode requires a text prompt")
+  // decision: trim the prompt; not paste its outer whitespace because AGY 1.5.19
+  // trims the submitted request itself, before the model and the transcript see it.
   const expectedPrompt = prompt.replace(/\r\n?/g, "\n").trim()
   // Only literal text enters the editor. Never submit keys or native commands.
   if (!expectedPrompt || /^[!/]/.test(expectedPrompt) || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(expectedPrompt)) {

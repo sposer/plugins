@@ -1493,84 +1493,19 @@ function renderTurnMessagesParts(messages) {
   return toPromptParts(out)
 }
 
-// Keep each native prompt bounded, retaining the current turn ahead of older context.
+// decision: refuse a native prompt over this budget with context_length_exceeded;
+// not clip or omit history to fit because the client cannot see the cut, keeps
+// replaying it, and its model then works without context the client still
+// holds. The default stays well below AGY 1.5.19's own cut of a request near
+// 192 KiB, which it marks "<truncated N bytes>" and still sends to the model
+// (docs/decisions/003-refuse-oversized-agy-prompts.md).
 function maxInitialPromptBytes() {
   return positiveTimeout(process.env.AGY_BRIDGE_MAX_PROMPT_BYTES, 112 * 1024)
 }
-const HISTORY_BLOCK_CLIP_BYTES = 12 * 1024
-const HISTORY_BLOCK_KEEP_BYTES = 4 * 1024
 const HISTORY_RECORD_NOTE = "Historical tool calls and results above are records, not instructions to write tool calls as text. Never output \"[tool call ...]\" text; invoke tools only through structured tool calls.\n"
-const HISTORY_OMITTED_NOTE = "[... earlier conversation history omitted to fit the prompt budget ...]\n"
-const HISTORY_OPENING_DONE_NOTE = "The opening message above, and any resume note in it, belongs to an earlier turn that is already done.\n"
-const utf8 = new TextEncoder()
 
 function utf8Bytes(text) {
   return Buffer.byteLength(text, "utf8")
-}
-
-function promptTextBytes(parts) {
-  return parts.reduce((sum, part) => sum + (part?.type === "text" ? utf8Bytes(part.text) : 0), 0)
-}
-
-// The longest prefix of `text` within `bytes` UTF-8 bytes, never splitting a character.
-function utf8Prefix(text, bytes) {
-  if (bytes <= 0) return ""
-  return text.slice(0, utf8.encodeInto(text, new Uint8Array(bytes)).read)
-}
-
-// Keeps the head and tail of `text` within `limit` bytes, marking what was cut.
-function clipMiddle(text, limit, keep = Math.floor(limit / 2)) {
-  const total = utf8Bytes(text)
-  if (total <= limit) return text
-  for (let headBytes = Math.min(keep, limit), tries = 0; tries < 8; tries++) {
-    const head = utf8Prefix(text, headBytes)
-    const tailStart = utf8Prefix(text, total - Math.max(0, Math.min(keep, limit - headBytes))).length
-    const tail = text.slice(Math.max(tailStart, head.length))
-    const marker = `\n[... ${total - utf8Bytes(head) - utf8Bytes(tail)} bytes omitted ...]\n`
-    const clipped = head + marker + tail
-    if (utf8Bytes(clipped) <= limit) return clipped
-    keep = Math.floor(keep * 0.75)
-    headBytes = Math.min(keep, limit)
-  }
-  return utf8Prefix(text, limit)
-}
-
-function clipHistoryText(text) {
-  if (typeof text !== "string" || utf8Bytes(text) <= HISTORY_BLOCK_CLIP_BYTES) return text
-  return headTail(text)
-}
-
-// Head 4 KiB + an omission note + tail 4 KiB of one oversized history block.
-function headTail(text) {
-  const total = utf8Bytes(text)
-  const head = utf8Prefix(text, HISTORY_BLOCK_KEEP_BYTES)
-  const tail = text.slice(utf8Prefix(text, total - HISTORY_BLOCK_KEEP_BYTES).length)
-  return `${head}\n[... ${total - utf8Bytes(head) - utf8Bytes(tail)} bytes of this history block omitted ...]\n${tail}`
-}
-
-// A copy of a history message whose oversized text blocks, tool results and
-// tool-call arguments keep only their head and tail. The original is untouched.
-function clipHistoryMessage(message) {
-  if (typeof message.content === "string") return { ...message, content: clipHistoryText(message.content) }
-  if (!Array.isArray(message.content)) return message
-  return {
-    ...message,
-    content: message.content.map((block) => {
-      if (block?.type === "text" && typeof block.text === "string") return { ...block, text: clipHistoryText(block.text) }
-      if (block?.type === "tool_result") {
-        if (typeof block.content === "string") return { ...block, content: clipHistoryText(block.content) }
-        if (Array.isArray(block.content)) {
-          return { ...block, content: block.content.map((part) => part?.type === "text" && typeof part.text === "string"
-            ? { ...part, text: clipHistoryText(part.text) } : part) }
-        }
-      }
-      if (block?.type === "tool_use") {
-        const args = JSON.stringify(block.input ?? {})
-        if (utf8Bytes(args) > HISTORY_BLOCK_CLIP_BYTES) return { ...block, input: { truncated_arguments: headTail(args) } }
-      }
-      return block
-    }),
-  }
 }
 
 function renderHistoryEntry(message) {
@@ -1582,23 +1517,6 @@ function renderHistoryEntry(message) {
     appendPrompt(out, message.role === "user" || queued ? "Human: " : `${message.role}: `)
     appendPrompt(out, renderTurnMessageParts(message))
     appendPrompt(out, "\n")
-  }
-  return out
-}
-
-// Shrinks the largest text parts (head and tail kept) until the text fits `limit`.
-function clipPartsToBytes(parts, limit) {
-  const out = parts.map((part) => ({ ...part }))
-  for (let guard = 0; guard < 64; guard++) {
-    const excess = promptTextBytes(out) - limit
-    if (excess <= 0) break
-    let largest = null
-    for (const part of out) {
-      if (part.type === "text" && (!largest || utf8Bytes(part.text) > utf8Bytes(largest.text))) largest = part
-    }
-    if (!largest) break
-    const size = utf8Bytes(largest.text)
-    largest.text = clipMiddle(largest.text, Math.max(0, size - excess))
   }
   return out
 }
@@ -1642,226 +1560,24 @@ function isUserTask(message) {
   return message.content.some((block) => !isMetaOnlyUserText(blockText(block)))
 }
 
-// Index right after the last completed assistant reply (an assistant run with
-// no tool_use), or 0 when the conversation is still in its first turn.
-function lastCompletedTurnEnd(history) {
-  for (let end = history.length; end > 0;) {
-    if (history[end - 1].role !== "assistant") {
-      end--
-      continue
-    }
-    let start = end - 1
-    while (start > 0 && history[start - 1].role === "assistant") start--
-    const hasToolUse = history.slice(start, end).some((message) =>
-      Array.isArray(message.content) && message.content.some((block) => block?.type === "tool_use"))
-    if (!hasToolUse) return end
-    end = start
-  }
-  return 0
-}
-
-// Bounds of the non-assistant, non-tool_result run around `index` when at
-// least one message in it is a user task; null when the run is meta-only.
-function userTurnRun(history, index) {
-  if (index < 0 || index >= history.length) return null
-  let start = index
-  while (start > 0 && history[start - 1].role !== "assistant" && !isToolResultMessage(history[start - 1])) start--
-  let end = index + 1
-  while (end < history.length && history[end].role !== "assistant" && !isToolResultMessage(history[end])) end++
-  const all = []
-  const tasks = []
-  const rest = []
-  for (let i = start; i < end; i++) {
-    if (i === 0) continue
-    all.push(i)
-    if (isUserTask(history[i])) tasks.push(i)
-    else rest.push(i)
-  }
-  const hasTask = tasks.length > 0 || (start === 0 && end > 0 && isUserTask(history[0]))
-  return hasTask ? { all, tasks, rest } : null
-}
-
-// The user-turn run that opened the active tool loop, if any.
-function loopOpeningRun(history, loopStart) {
-  for (let i = loopStart; i < history.length; i++) {
-    if (history[i].role === "assistant" || isToolResultMessage(history[i])) break
-    if (isUserTask(history[i])) return userTurnRun(history, i)
-  }
-  return null
-}
-
-// The latest user-turn run at or after `loopStart`, never reaching back into
-// an earlier completed turn.
-function latestLoopTaskRun(history, loopStart) {
-  for (let i = history.length - 1; i >= loopStart; i--) {
-    if (isUserTask(history[i])) return userTurnRun(history, i)
-  }
-  return null
-}
-
-// Byte size of `indices` (sorted, unique) plus an omission note for each gap.
-function keptSliceBytes(indices, totalLength, entries, noteBytes) {
-  let bytes = 0
-  let next = 0
-  for (const i of indices) {
-    if (i > next) bytes += noteBytes
-    bytes += entries[i].bytes
-    next = i + 1
-  }
-  if (next < totalLength) bytes += noteBytes
-  return bytes
-}
-
-function clipHistoryEntryParts(parts, limit) {
-  if (limit <= 0) return []
-  const needNewline = parts.at(-1)?.type === "text" && parts.at(-1).text.endsWith("\n")
-  const textLimit = needNewline ? Math.max(0, limit - 1) : limit
-  const clipped = clipPartsToBytes(parts, textLimit)
-  if (needNewline) {
-    const last = clipped.at(-1)
-    if (last?.type === "text" && !last.text.endsWith("\n")) last.text += "\n"
-  }
-  return promptTextBytes(clipped) <= limit ? clipped : clipPartsToBytes(clipped, limit)
-}
-
-function clipHistoryEntry(entry, limit) {
-  const parts = clipHistoryEntryParts(entry.parts, limit)
-  return { parts, bytes: promptTextBytes(parts) }
-}
-
-function fillHistoryTail(entries, floor, left, noteBytes) {
-  const tail = []
-  for (let i = entries.length - 1; i > floor; i--) {
-    const cost = entries[i].bytes - (i === floor + 1 ? noteBytes : 0)
-    if (cost > left) break
-    left -= cost
-    tail.unshift(i)
-  }
-  return { tail, left }
-}
-
-// `reserveBytes` is text the caller appends after </current_turn>.
-function renderInitialPromptParts(body, callerWorkDir, reserveBytes = 0) {
+function renderInitialPromptParts(body, callerWorkDir) {
   const { history, messages: current } = trailingMessages(body)
-  const budget = Math.max(0, maxInitialPromptBytes() - reserveBytes)
-  const head = []
+  const out = []
   const system = systemText(body)
-  if (system.trim()) appendPrompt(head, `<external_system_instructions>\n${outgoing(system)}\n</external_system_instructions>\n`)
-  if (callerWorkDir) appendPrompt(head, `\n${workDirNote(callerWorkDir)}\n\n`)
+  if (system.trim()) appendPrompt(out, `<external_system_instructions>\n${outgoing(system)}\n</external_system_instructions>\n`)
+  if (callerWorkDir) appendPrompt(out, `\n${workDirNote(callerWorkDir)}\n\n`)
   const currentParts = renderTurnMessagesParts(current)
   // A fresh conversation needs no wrapper; it would only add tokens.
-  if (!head.length && !history.length) return clipPartsToBytes(currentParts, budget)
-  const historyOpen = history.length ? "<conversation_history>\n" : ""
-  const historyClose = history.length ? HISTORY_RECORD_NOTE + "</conversation_history>\n\n" : ""
-  const turnOpen = "<current_turn>\n"
-  const turnClose = "\n</current_turn>"
-  const frame = utf8Bytes(historyOpen + historyClose + turnOpen + turnClose)
-  // Mandatory segments first: instructions, the frame and the current turn.
-  // An oversized current turn keeps its head and tail; instructions shrink
-  // only when they alone would not leave the current turn any room.
-  let headParts = head
-  let turn = currentParts
-  if (promptTextBytes(headParts) + frame + promptTextBytes(turn) > budget) {
-    const forTurn = Math.max(0, budget - frame - promptTextBytes(headParts))
-    turn = clipPartsToBytes(turn, Math.max(forTurn, Math.min(promptTextBytes(turn), Math.floor((budget - frame) / 2))))
-    headParts = clipPartsToBytes(headParts, Math.max(0, budget - frame - promptTextBytes(turn)))
-  }
-  let room = budget - frame - promptTextBytes(headParts) - promptTextBytes(turn)
-  const render = (message) => {
-    const parts = renderHistoryEntry(message)
-    return { parts, bytes: promptTextBytes(parts) }
-  }
-  const overRoom = (list) => list.reduce((sum, entry) => sum + entry.bytes, 0) > room
-  // A replay that fits is sent whole; only one that does not has its big
-  // blocks clipped first (#1055).
-  let entries = history.map(render)
-  if (overRoom(entries)) entries = history.map((message) => render(clipHistoryMessage(message)))
-  let kept = entries
-  let showOpeningDone = false
-  if (overRoom(entries)) {
-    const noteBytes = utf8Bytes(HISTORY_OMITTED_NOTE)
-    const inToolLoop = current.some(isToolResultMessage)
-    const loopStart = inToolLoop ? lastCompletedTurnEnd(history) : history.length
-    const openingDoneBytes = utf8Bytes(HISTORY_OPENING_DONE_NOTE)
-    let reservedOpeningDone = false
-    if (room < noteBytes) {
-      kept = []
-    } else {
-      if (inToolLoop && loopStart > 0 && room >= noteBytes + openingDoneBytes) {
-        reservedOpeningDone = true
-        room -= openingDoneBytes
-      }
-      // Keep the opening anchor message and the newest messages that still fit;
-      // the early middle of the conversation gives way to omission notes.
-      let keep = []
-      if (entries.length && keptSliceBytes([0], entries.length, entries, noteBytes) <= room) {
-        keep.push(0)
-      }
-      // Mid tool loop, the user's prompt run that started it says what the loop is
-      // for (plus any later user steer run): keep it after the anchor, with a note
-      // for each gap (#1053, #1055).
-      if (inToolLoop) {
-        const runs = [loopOpeningRun(history, loopStart), latestLoopTaskRun(history, loopStart)].filter(Boolean)
-        const whole = [...new Set([...keep, ...runs.flatMap((run) => run.all)])].sort((a, b) => a - b)
-        if (whole.length > keep.length && keptSliceBytes(whole, entries.length, entries, noteBytes) <= room) {
-          keep = whole
-        } else {
-          const order = [...new Set([...runs.flatMap((run) => run.tasks), ...runs.flatMap((run) => run.rest)])]
-          for (const idx of order) {
-            if (keep.includes(idx)) continue
-            const nextKeep = [...keep, idx].sort((a, b) => a - b)
-            if (keptSliceBytes(nextKeep, entries.length, entries, noteBytes) <= room) keep = nextKeep
-          }
-        }
-      }
-      let left = room - keptSliceBytes(keep, entries.length, entries, noteBytes)
-      const floor = keep.length ? keep.at(-1) : -1
-      let { tail, left: remainingLeft } = fillHistoryTail(entries, floor, left, noteBytes)
-      const lastIdx = entries.length - 1
-      if (lastIdx >= 0 && tail.length === 0 && !keep.includes(lastIdx)) {
-        // Never let an oversized history[0] squeeze out the newest turn before <current_turn>.
-        if (keep.length === 1 && keep[0] === 0 && lastIdx > 0 && room >= 4096 + noteBytes &&
-          entries[0].bytes > Math.floor((room - noteBytes) / 2) &&
-          remainingLeft < Math.min(entries[lastIdx].bytes, Math.floor((room - noteBytes) / 2))) {
-          const reservedLast = Math.min(entries[lastIdx].bytes, Math.floor((room - noteBytes) / 2))
-          entries[0] = clipHistoryEntry(entries[0], Math.max(2048, room - noteBytes - reservedLast))
-          left = room - keptSliceBytes(keep, entries.length, entries, noteBytes)
-          ;({ tail, left: remainingLeft } = fillHistoryTail(entries, floor, left, noteBytes))
-        }
-        if (tail.length === 0 && !keep.includes(lastIdx)) {
-          const gapSaved = keep.length === 0 ? 0 : (lastIdx === floor + 1 ? noteBytes : 0)
-          const avail = remainingLeft + gapSaved
-          if (avail >= 512) {
-            entries[lastIdx] = clipHistoryEntry(entries[lastIdx], avail)
-            tail.unshift(lastIdx)
-          }
-        }
-      }
-      const keptIndices = [...keep, ...tail]
-      kept = []
-      let next = 0
-      for (const i of keptIndices) {
-        if (i > next) kept.push(null)
-        kept.push(entries[i])
-        next = i + 1
-      }
-      if (next < entries.length) kept.push(null)
-      showOpeningDone = reservedOpeningDone && keep.includes(0) && kept.includes(null) &&
-        keptIndices.some((i) => i >= loopStart && isUserTask(history[i]))
-    }
-  }
-  const out = []
-  appendPrompt(out, headParts)
+  if (!out.length && !history.length) return currentParts
   if (history.length) {
-    appendPrompt(out, historyOpen)
-    for (const entry of kept) appendPrompt(out, entry ? entry.parts : HISTORY_OMITTED_NOTE)
-    if (showOpeningDone) appendPrompt(out, HISTORY_OPENING_DONE_NOTE)
-    appendPrompt(out, historyClose)
+    appendPrompt(out, "<conversation_history>\n")
+    for (const message of history) appendPrompt(out, renderHistoryEntry(message))
+    appendPrompt(out, HISTORY_RECORD_NOTE + "</conversation_history>\n\n")
   }
-  appendPrompt(out, turnOpen)
-  appendPrompt(out, turn)
-  appendPrompt(out, turnClose)
-  return promptTextBytes(out) <= budget ? out : clipPartsToBytes(out, budget)
+  appendPrompt(out, "<current_turn>\n")
+  appendPrompt(out, currentParts)
+  appendPrompt(out, "\n</current_turn>")
+  return out
 }
 
 function validateBody(body) {
@@ -2446,7 +2162,7 @@ class TuiTurn {
     const reason = this.reason ?? (error ? "failed" : "completed")
     logBridgeEvent("turn_end", { turn: this.id, reason, status, ...(error?.phase ? { phase: error.phase } : {}),
       ms: Date.now() - this.startedAt, calls: this.calls, steps: this.usage.steps, ...this.phases,
-      ...(error?.detail ? { pty: error.detail } : {}), ...(this.reading ? {} : { unread: true }) })
+      ...(error?.detail ? { pty: error.detail } : {}), ...(error?.transcript ? { transcript: error.transcript } : {}), ...(this.reading ? {} : { unread: true }) })
     // An exposed call's result still comes back later, whether or not its response is still being built.
     if (pending) rememberEndedCall(pending.block.id, `${reason}:${status}`)
     if (!this.waiter) return
@@ -2596,9 +2312,7 @@ async function tuiResponse(agy, body, selection, init, identity) {
       held = tuiCalls.get(lastAssistantCalls(trailing.history)[0]?.id)
       if (!held?.matchesPending(trailing.history, identity)) held = undefined
     }
-    const reminder = outputFormatReminder(body)
-    const parts = mergePromptParts(renderInitialPromptParts(body, workDir,
-      reminder.length ? promptTextBytes(reminder) + 2 : 0), reminder)
+    const parts = mergePromptParts(renderInitialPromptParts(body, workDir), outputFormatReminder(body))
     const images = []
     // decision: mark each image's original position; not interleave pastes
     // because AGY sends all clipboard attachments after its text. Revisit when
@@ -2609,6 +2323,13 @@ async function tuiResponse(agy, body, selection, init, identity) {
       return `[Image ${images.length} is attached]`
     }).join("")
     const inputParts = images.length ? [{ type: "text", text: prompt }, ...images] : undefined
+    const promptBytes = utf8Bytes(prompt)
+    const maxPromptBytes = maxInitialPromptBytes()
+    if (promptBytes > maxPromptBytes) {
+      logBridgeEvent("reject", { reason: "prompt_too_long", bytes: promptBytes, limit: maxPromptBytes })
+      throw Object.assign(new Error(`agy bridge: prompt is too long: ${promptBytes} bytes > ${maxPromptBytes} maximum for one native turn`),
+        { statusCode: 400, code: "context_length_exceeded" })
+    }
     parseTuiInput(prompt, inputParts)
     if (held) {
       held.end(blocks.length ? "superseded" : "abandoned")
