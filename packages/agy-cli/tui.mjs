@@ -6,9 +6,17 @@ import { StringDecoder } from "node:string_decoder"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { terminalCredential, tokenFile } from "./account.mjs"
+import { processExists } from "./proc.mjs"
 import { prepareTuiInput } from "./tui-input.mjs"
 
 const SCRIPT = "/usr/bin/script"
+const ROOT_PREFIX = "magpie-agy-tui-"
+// Names the bridge process that owns a private directory. A restarted
+// container can give its new process the old PID; the start time differs.
+const OWNER_FILE = "owner.json"
+const OWNER = { pid: process.pid, origin: Math.round(performance.timeOrigin) }
+const SWEEP_EVERY = 60 * 60 * 1000
+let sweptAt = -Infinity
 const MAX_TRANSCRIPT = 32 * 1024 * 1024
 const PASTE_ON = "\x1b[?2004h"
 const READY = "? for shortcuts"
@@ -53,27 +61,52 @@ function quote(value) {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
 
+// Removes private directories whose bridge process is gone, including the
+// conversations it kept for resumption. A directory without an owner file
+// (still being created, or from an older bridge) stays.
+async function sweep() {
+  const now = performance.now()
+  if (now - sweptAt < SWEEP_EVERY) return
+  sweptAt = now
+  const tmp = os.tmpdir()
+  for (const name of await fs.readdir(tmp).catch(() => [])) {
+    if (!name.startsWith(ROOT_PREFIX)) continue
+    const dir = path.join(tmp, name)
+    let owner
+    try { owner = JSON.parse(await fs.readFile(path.join(dir, OWNER_FILE), "utf8")) } catch { continue }
+    const gone = owner?.pid === OWNER.pid ? owner.origin !== OWNER.origin : !processExists(owner?.pid)
+    if (gone) await fs.rm(dir, { force: true, recursive: true }).catch(() => {})
+  }
+}
+
+const transcriptFile = (brain, id) => path.join(brain, id, ".system_generated", "logs", "transcript_full.jsonl")
+
+// Writes the private configuration of one launch. A kept conversation's
+// directory gets it again: its MCP port and token belong to the new turn.
 async function setup(root, env, mcp, toolNames) {
   const home = path.join(root, "home")
   const cwd = path.join(root, "work")
   const cli = path.dirname(tokenFile(home))
   const cache = path.join(cli, "cache")
-  await fs.mkdir(cwd, { mode: 0o700 })
+  await fs.mkdir(cwd, { recursive: true, mode: 0o700 })
   await fs.mkdir(cache, { recursive: true, mode: 0o700 })
 
   // Do not load settings, MCP, plugins or other state from the selected HOME.
   const credential = terminalCredential(env)
+  let token
   if (credential && !credential.adc) {
-    let token
     try { token = await fs.readFile(credential.file) } catch (err) {
       if (err.code !== "ENOENT") throw err
     }
-    if (token) await fs.writeFile(tokenFile(home), token, { mode: 0o600 })
   }
+  // A kept conversation signs in only as its account does now.
+  if (token) await fs.writeFile(tokenFile(home), token, { mode: 0o600 })
+  else await fs.rm(tokenFile(home), { force: true })
   const write = (file, object) => fs.writeFile(file, JSON.stringify(object), { mode: 0o600 })
   // --settings in 1.5.18 does not accept strictMode. Trust only the empty
   // workspace created above; trusting it does not override the explicit denies.
   const bridge = toolNames.length > 0
+  const config = path.join(path.dirname(cli), "config")
   await write(path.join(cli, "settings.json"), {
     strictMode: true,
     trustedWorkspaces: [cwd],
@@ -86,7 +119,6 @@ async function setup(root, env, mcp, toolNames) {
   if (bridge) {
     // Use the same stdio configuration written by `agy mcp add` in the private HOME.
     // The agent adds no local tools and inherits only this private MCP catalog.
-    const config = path.join(path.dirname(cli), "config")
     const agent = path.join(cwd, ".agents", "agents", BRIDGE_AGENT)
     await fs.mkdir(config, { recursive: true, mode: 0o700 })
     await fs.mkdir(agent, { recursive: true, mode: 0o700 })
@@ -111,6 +143,8 @@ async function setup(root, env, mcp, toolNames) {
       "Use only the client MCP tools for tool calls.",
       "",
     ].join("\n"), { mode: 0o600 })
+  } else {
+    await fs.rm(path.join(config, "mcp_config.json"), { force: true })
   }
   // Local UI state for an already configured gateway account. Do not send
   // wizard keystrokes (which can also toggle the default data-use checkbox).
@@ -180,6 +214,7 @@ function departure(expected, actual) {
 // because edits and wrapping are not append-only model text. Revisit when AGY
 // exposes reply deltas before step completion (docs/decisions/001-native-agy-tool-routing.md).
 // Reads the rows AGY appends for the submitted turn, from the last read offset.
+// In a resumed conversation, the requests of its earlier turns are passed over.
 class Transcript {
   #brain
   #file
@@ -192,12 +227,19 @@ class Transcript {
   #onToolThinking
   #thinkingThrough = 0
   #reply
+  #earlier
+  #passed
 
-  constructor(brain, prompt, allowedToolCalls, onToolThinking) {
+  constructor(brain, prompt, allowedToolCalls, onToolThinking, resume) {
     this.#brain = brain
     this.#onToolThinking = onToolThinking
     this.#request = expandTabs(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`)
     this.#allowedToolCalls = allowedToolCalls
+    if (resume) {
+      this.id = resume.id
+      this.#file = transcriptFile(brain, resume.id)
+    }
+    this.#earlier = resume?.inputs ?? 0
     this.#reset()
   }
 
@@ -206,8 +248,14 @@ class Transcript {
     this.#decoder = new StringDecoder("utf8")
     this.#carry = ""
     this.#reply = undefined
+    this.#passed = 0
     this.submitted = false
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, steps: 0, toolCalls: 0 }
+  }
+
+  // Requests in the conversation once this turn's is recorded.
+  get inputs() {
+    return this.#passed + (this.submitted ? 1 : 0)
   }
 
   // Returns whether new rows were read.
@@ -218,7 +266,8 @@ class Transcript {
           /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(entry.name))
         if (!dirs.length) return false
         if (dirs.length !== 1) throw tuiError("more than one native TUI conversation was created")
-        this.#file = path.join(this.#brain, dirs[0].name, ".system_generated", "logs", "transcript_full.jsonl")
+        this.id = dirs[0].name
+        this.#file = transcriptFile(this.#brain, this.id)
       }
       const stat = await fs.stat(this.#file)
       if (!stat.isFile() || stat.size > MAX_TRANSCRIPT) throw tuiError("the native TUI transcript is too large or invalid")
@@ -250,6 +299,10 @@ class Transcript {
 
   #row(row) {
     if (row.type === "USER_INPUT") {
+      if (this.#passed < this.#earlier) {
+        this.#passed++
+        return
+      }
       if (this.submitted || row.source !== "USER_EXPLICIT" || row.status !== "DONE") {
         throw tuiError("the native TUI transcript did not match the submitted turn")
       }
@@ -298,10 +351,11 @@ class Transcript {
   }
 }
 
-function launch(agyPath, model, effort, local, pidFile, bridge) {
+function launch(agyPath, model, effort, local, pidFile, bridge, conversation) {
   // decision: use native default mode with explicit denies; not plan because
   // agy rewrites the prompt as /plan and injects planning/artifact instructions.
   const args = [agyPath, "--model", model, "--log-file", "/dev/null"]
+  if (conversation) args.push("--conversation", conversation)
   if (bridge) args.push("--agent", BRIDGE_AGENT)
   if (effort) args.push("--effort", effort)
   // util-linux script creates a second session whose leader is its command
@@ -346,8 +400,11 @@ async function stop(child, closed, pidFile) {
 // bridge holds one of this turn's tool calls for the client, which is not a
 // lack of progress. observer.progress receives the turn's token totals and call
 // count after new rows, and observer.phase the "ready" and "submitted" milestones.
+// keep leaves the private directory of a completed turn in place and returns
+// it as conversation, which the caller then owns; resume takes one back and
+// continues its native conversation with this turn.
 export async function runTui(agyPath, {
-  prompt, parts, model, effort, signal, timeoutMs = 120_000, env = {}, mcp, observer = {},
+  prompt, parts, model, effort, signal, timeoutMs = 120_000, env = {}, mcp, observer = {}, keep = false, resume,
 }) {
   if (signal?.aborted) throw cancelled()
   if (process.platform !== "linux") throw tuiError("TUI mode requires Linux and util-linux script", 503)
@@ -357,7 +414,7 @@ export async function runTui(agyPath, {
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw tuiError("invalid TUI timeout", 400)
   const toolNames = bridgeToolNames(mcp)
   const allowedToolCalls = new Set(toolNames.map(bridgeModelName))
-  let root, child, closed
+  let root, scratch, child, closed, kept
   const wake = new AbortController()
   const abort = () => wake.abort()
   signal?.addEventListener("abort", abort, { once: true })
@@ -386,14 +443,27 @@ export async function runTui(agyPath, {
   }
   limit(Math.min(READY_TIMEOUT, timeoutMs))
   try {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-agy-tui-"))
+    if (resume) root = resume.directory
+    else {
+      sweep().catch(() => {})
+      root = await fs.mkdtemp(path.join(os.tmpdir(), ROOT_PREFIX))
+      await fs.writeFile(path.join(root, OWNER_FILE), JSON.stringify(OWNER), { mode: 0o600 })
+    }
     const local = await setup(root, env, mcp, toolNames)
-    const input = await prepareTuiInput(root, { prompt, parts, env: local.env })
+    // AGY would start a new conversation in place of one that is gone.
+    if (resume) await fs.access(transcriptFile(local.brain, resume.id)).catch(() => {
+      throw tuiError("the kept native conversation is gone")
+    })
+    // Files of this launch alone: its PID and staged images.
+    scratch = path.join(root, "launch")
+    await fs.rm(scratch, { force: true, recursive: true })
+    await fs.mkdir(scratch, { mode: 0o700 })
+    const input = await prepareTuiInput(scratch, { prompt, parts, env: local.env })
     const text = input.expectedPrompt
     local.env = input.env
-    const pidFile = path.join(root, "pty.pid")
+    const pidFile = path.join(scratch, "pty.pid")
     check()
-    child = launch(path.resolve(agyPath), model, effort, local, pidFile, toolNames.length > 0)
+    child = launch(path.resolve(agyPath), model, effort, local, pidFile, toolNames.length > 0, resume?.id)
     closed = new Promise(resolve => child.once("close", resolve))
     child.once("error", () => { problem ||= tuiError("could not launch the native TUI or util-linux script", 503); abort() })
     child.once("close", () => { problem ||= tuiError("the native TUI exited before a complete turn"); abort() })
@@ -437,7 +507,7 @@ export async function runTui(agyPath, {
     // gateway prompts to other processes running as the same user.
     await input.paste(child.stdin, pause, () => screen.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""))
     limit(Math.min(SUBMIT_TIMEOUT, timeoutMs))
-    const transcript = new Transcript(local.brain, text, allowedToolCalls, observer.toolThinking)
+    const transcript = new Transcript(local.brain, text, allowedToolCalls, observer.toolThinking, resume)
     for (;;) {
       await transcript.read()
       check()
@@ -450,7 +520,11 @@ export async function runTui(agyPath, {
     observer.progress?.({ ...transcript.usage })
     for (;;) {
       const result = transcript.result()
-      if (result) return result
+      if (result) {
+        if (!keep) return result
+        kept = { directory: root, id: transcript.id, inputs: transcript.inputs }
+        return { ...result, conversation: kept }
+      }
       await sleep(75)
       if (observer.waiting?.()) limit(timeoutMs)
       // Read before checking the bound, so a row written just before it counts.
@@ -467,10 +541,16 @@ export async function runTui(agyPath, {
   } finally {
     signal?.removeEventListener("abort", abort)
     try {
-      if (child) await stop(child, closed, path.join(root, "pty.pid"))
+      if (child) await stop(child, closed, path.join(scratch, "pty.pid"))
       if (signal?.aborted) throw cancelled()
+    } catch (err) {
+      kept = undefined
+      throw err
     } finally {
-      if (root) await fs.rm(root, { force: true, recursive: true }).catch(() => {
+      // A conversation that did not complete this turn is not kept, even a
+      // resumed one. A kept one's launch files go at its next launch at the latest.
+      if (kept) await fs.rm(scratch, { force: true, recursive: true }).catch(() => {})
+      else if (root) await fs.rm(root, { force: true, recursive: true }).catch(() => {
         throw tuiError("could not clean up the private TUI directory")
       })
     }

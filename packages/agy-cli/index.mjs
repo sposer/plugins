@@ -1990,6 +1990,53 @@ function logBridgeEvent(action, fields) {
 const endedCalls = new Map()
 const ENDED_CALLS_MAX = 64
 
+// Native conversations of completed turns, by the request that continues
+// them, least recently used first. Each owns its private directory.
+const keptConversations = new Map()
+
+// decision: keep the native conversation of a completed turn and resume it
+// with only the client's new messages; not replay the whole history in every
+// turn because the pasted prompt then grows with the history, fails once it
+// outgrows one native request, and gives the model earlier tool steps as text.
+// Not a resident agy per conversation because each idle process past the
+// first holds 105 to 140 MiB of its own, to save about 0.5 s per turn; a kept
+// conversation is a directory of about 1.3 MB
+// (docs/decisions/004-resume-kept-agy-conversations.md).
+function maxKeptConversations() {
+  const value = process.env.AGY_BRIDGE_MAX_CONVERSATIONS
+  const parsed = Number(value)
+  return value?.trim() && Number.isInteger(parsed) && parsed >= 0 ? parsed : 64
+}
+
+// A conversation continues only with the account, scope, instructions,
+// selection and working directory it began with, after the same messages.
+function conversationKey({ identity, instructions, selection, workDir }, messages) {
+  return digest(stableJSON([identity.home ?? null, identity.scope, instructionsIdentity(instructions),
+    selection.model, selection.effort ?? null, workDir ?? null, historyKey(messages)]))
+}
+
+function keepConversation(key, conversation) {
+  const kept = keptConversations.get(key)
+  keptConversations.delete(key)
+  if (kept && kept !== conversation) dropConversation(kept)
+  keptConversations.set(key, conversation)
+  while (keptConversations.size > maxKeptConversations()) {
+    const [oldest, evicted] = keptConversations.entries().next().value
+    keptConversations.delete(oldest)
+    dropConversation(evicted)
+  }
+}
+
+function takeConversation(key) {
+  const conversation = keptConversations.get(key)
+  keptConversations.delete(key)
+  return conversation
+}
+
+function dropConversation(conversation) {
+  fs.rm(conversation.directory, { force: true, recursive: true }, () => {})
+}
+
 function zeroUsage() {
   return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, steps: 0, toolCalls: 0 }
 }
@@ -2112,7 +2159,8 @@ class TuiTurn {
   start(agy, options, cause) {
     tuiTurns.add(this)
     logBridgeEvent("turn_start", { turn: this.id, model: options.model.slice(0, 128), ...(options.effort ? { effort: options.effort } : {}),
-      tools: this.tools.length, images: options.parts ? options.parts.length - 1 : 0, ...(cause ? { replay: cause } : {}) })
+      tools: this.tools.length, images: options.parts ? options.parts.length - 1 : 0, ...(cause ? { replay: cause } : {}),
+      ...(options.resume ? { resumed: options.resume.inputs } : {}) })
     this.closed = (async () => {
       let event
       try {
@@ -2165,7 +2213,11 @@ class TuiTurn {
       ...(error?.detail ? { pty: error.detail } : {}), ...(error?.transcript ? { transcript: error.transcript } : {}), ...(this.reading ? {} : { unread: true }) })
     // An exposed call's result still comes back later, whether or not its response is still being built.
     if (pending) rememberEndedCall(pending.block.id, `${reason}:${status}`)
-    if (!this.waiter) return
+    if (!this.waiter) {
+      // A reply no request reads is one the client cannot continue from.
+      if (event.result?.conversation) dropConversation(event.result.conversation)
+      return
+    }
     this.events.length = 0
     this.push(event)
   }
@@ -2278,8 +2330,11 @@ function literalText(text) {
   })
 }
 
-async function tuiResponse(agy, body, selection, init, identity) {
+// replayCause names why a request that could have resumed a kept conversation
+// replays its history instead.
+async function tuiResponse(agy, body, selection, init, identity, replayCause) {
   if (process.platform !== "linux") return jsonError(503, "agy bridge: the native terminal requires Linux and util-linux script")
+  let resume, resumeKey, started = false
   try {
     const { signal } = init
     if (signal?.aborted) return jsonError(499, "agy bridge: the TUI turn was cancelled")
@@ -2287,7 +2342,7 @@ async function tuiResponse(agy, body, selection, init, identity) {
     const tools = normalizeTools(body)
     const workDir = namedWorkDirectory(body, init)
     const trailing = trailingMessages(body)
-    let held, cause
+    let held, cause = replayCause
     if (blocks.length) {
       if (replayHistoryProblem(body, blocks)) throw new UnsupportedContent("unmatched or incomplete tool results")
       held = blocks.map(block => tuiCalls.get(block.tool_use_id)).find(Boolean)
@@ -2312,7 +2367,13 @@ async function tuiResponse(agy, body, selection, init, identity) {
       held = tuiCalls.get(lastAssistantCalls(trailing.history)[0]?.id)
       if (!held?.matchesPending(trailing.history, identity)) held = undefined
     }
-    const parts = mergePromptParts(renderInitialPromptParts(body, workDir), outputFormatReminder(body))
+    if (!blocks.length && !held && !replayCause && trailing.history.length && maxKeptConversations()) {
+      resumeKey = conversationKey({ identity, instructions: systemText(body), selection, workDir }, trailing.history)
+      resume = takeConversation(resumeKey)
+    }
+    // A kept conversation already holds the instructions, working directory and history.
+    const parts = mergePromptParts(resume ? renderTurnMessagesParts(trailing.messages) : renderInitialPromptParts(body, workDir),
+      outputFormatReminder(body))
     const images = []
     // decision: mark each image's original position; not interleave pastes
     // because AGY sends all clipboard attachments after its text. Revisit when
@@ -2343,14 +2404,26 @@ async function tuiResponse(agy, body, selection, init, identity) {
     }
     if (signal?.aborted) return jsonError(499, "agy bridge: the TUI turn was cancelled")
     const turn = new TuiTurn(tools, body, identity, workDir, selection)
+    started = true
     turn.start(agy, {
-      prompt, parts: inputParts, ...selection,
+      prompt, parts: inputParts, ...selection, keep: maxKeptConversations() > 0, resume,
       timeoutMs: configuredTimeout("AGY_BRIDGE_TURN_TIMEOUT_MS", TURN_TIMEOUT_MS), env: childEnv(),
     }, cause)
-    return await tuiReply(turn, body, signal)
+    if (!resume) return await tuiReply(turn, body, signal)
+    try {
+      return await tuiReply(turn, body, signal)
+    } catch (error) {
+      // AGY did not take the prompt into the kept conversation, which is gone
+      // now; the client's history still starts a new one.
+      if (error.statusCode === 499 || turn.phases.submitted_ms !== undefined) throw error
+      return await tuiResponse(agy, body, selection, init, identity, "resume_failed")
+    }
   } catch (error) {
     return jsonError(error.statusCode ?? 502, error.message, error.code,
       { noRetry: error.statusCode === 400 || error.noRetry })
+  } finally {
+    // A request that ends before its turn starts leaves the conversation to the next one.
+    if (resume && !started) keepConversation(resumeKey, resume)
   }
 }
 
@@ -2364,6 +2437,7 @@ async function tuiMessage(turn, body, signal) {
   if (call) await turn.usageThrough(call.ordinal)
   if (signal?.aborted) {
     turn.end("client_cancelled")
+    if (result.conversation) dropConversation(result.conversation)
     throw Object.assign(new Error("agy bridge: the TUI turn was cancelled"), { statusCode: 499 })
   }
   // The turn ended while this call waited for its usage row; its MCP request is gone.
@@ -2378,6 +2452,8 @@ async function tuiMessage(turn, body, signal) {
     ...(call ? [call.block] : []),
   ]
   if (call) turn.expose(call, body, content)
+  // The client's next prompt follows this reply.
+  if (result.conversation) keepConversation(conversationKey(turn, [...body.messages, { role: "assistant", content }]), result.conversation)
   const steps = turn.takeUsage(call ? turn.usage : result)
   // AGY 1.5.18 records no cache-write count for a step, so none is reported.
   const usage = { input_tokens: steps.inputTokens, output_tokens: steps.outputTokens,

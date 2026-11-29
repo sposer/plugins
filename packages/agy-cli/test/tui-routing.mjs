@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import fs from "node:fs"
 import path from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { test } from "node:test"
 import { baseBody, createBridgeKit, MESSAGES_URL, readSse, tick } from "./testkit.mjs"
 
@@ -62,6 +64,104 @@ test("a native prompt over the byte budget is refused for the client to compact,
   assert.deepEqual(prompts, [])
   assert.equal((await kit.request({ ...request, stream: false })).status, 200)
   assert.equal(prompts.length, 1)
+})
+
+// Answers as runTui does when the bridge keeps conversations: in a new one,
+// or in the resumed one with one more request.
+function answerKept(kit, conversations, { keep, resume }) {
+  if (!keep) return { text: "lemon" }
+  const conversation = resume ? { ...resume, inputs: resume.inputs + 1 }
+    : { directory: fs.mkdtempSync(path.join(kit.tmp, "conversation-")), id: randomUUID(), inputs: 1 }
+  conversations.push(conversation)
+  return { text: "lemon", conversation }
+}
+
+const after = (body, reply, text) => ({ ...body, messages: [...body.messages,
+  { role: "assistant", content: reply.content }, { role: "user", content: text },
+] })
+
+async function removed(directory) {
+  for (let i = 0; i < 100 && fs.existsSync(directory); i++) await delay(10)
+  return !fs.existsSync(directory)
+}
+
+test("the next request after a completed turn resumes its native conversation with only the new messages", async t => {
+  const conversations = []
+  const kit = await createBridgeKit({ runTui: (_file, args) => answerKept(kit, conversations, args) })
+  t.after(() => kit.dispose())
+  const opening = { ...request, stream: false, system: "Answer in one word." }
+  const first = await (await kit.request(opening)).json()
+  const next = after(opening, first, "Spell it backwards.")
+  // An edited history is another conversation: it replays in full and leaves the kept one.
+  const edited = structuredClone(next)
+  edited.messages[0].content = "The test word is lime."
+  assert.equal((await kit.request(edited)).status, 200)
+  assert.equal(kit.tuiRuns[1].resume, undefined)
+  assert.match(kit.tuiRuns[1].prompt, /The test word is lime\./)
+  const second = await (await kit.request(next)).json()
+  assert.deepEqual(second.content, [{ type: "text", text: "lemon" }])
+  assert.equal(kit.tuiRuns[2].resume, conversations[0])
+  // The native conversation already holds the instructions and the earlier messages.
+  assert.match(kit.tuiRuns[2].prompt, /Spell it backwards\./)
+  assert.doesNotMatch(kit.tuiRuns[2].prompt, /test word|one word/)
+  await kit.request(after(next, second, "And forwards?"))
+  assert.equal(kit.tuiRuns[3].resume.directory, conversations[0].directory)
+  assert.equal(kit.tuiRuns[3].resume.inputs, 2)
+  assert.ok(kit.tuiRuns.every(run => run.keep))
+})
+
+test("a kept conversation that fails before taking the prompt is replayed once, and one that took it is not", async t => {
+  const conversations = []
+  let failure
+  const kit = await createBridgeKit({ runTui: async (_file, args) => {
+    if (!args.resume || !failure) return answerKept(kit, conversations, args)
+    if (failure === "submitted") args.observer.phase("submitted")
+    throw Object.assign(new Error("native failure fixture"), { statusCode: failure === "submitted" ? 504 : 502 })
+  } })
+  t.after(() => kit.dispose())
+  const opening = { ...request, stream: false }
+  const first = await (await kit.request(opening)).json()
+  failure = "launch"
+  const next = after(opening, first, "Spell it backwards.")
+  const replayed = await kit.request(next)
+  assert.equal(replayed.status, 200)
+  assert.equal(kit.tuiRuns.length, 3)
+  assert.equal(kit.tuiRuns[1].resume, conversations[0])
+  assert.equal(kit.tuiRuns[2].resume, undefined)
+  assert.match(kit.tuiRuns[2].prompt, /The test word is lemon\.[\s\S]*Spell it backwards\./)
+  // Model steps may already have run once AGY recorded the prompt.
+  failure = "submitted"
+  const failed = await kit.request(after(next, await replayed.json(), "And forwards?"))
+  assert.equal(failed.status, 504)
+  assert.equal(kit.tuiRuns.length, 4)
+  assert.equal(kit.tuiRuns[3].resume, conversations[1])
+})
+
+test("kept conversations past AGY_BRIDGE_MAX_CONVERSATIONS go least recently used first, and 0 keeps none", async t => {
+  const conversations = []
+  const kit = await createBridgeKit({ env: { AGY_BRIDGE_MAX_CONVERSATIONS: "2" },
+    runTui: (_file, args) => answerKept(kit, conversations, args) })
+  t.after(() => kit.dispose())
+  const opening = word => ({ ...request, stream: false, messages: [{ role: "user", content: `The test word is ${word}.` }] })
+  const turn = async body => ({ body, reply: await (await kit.request(body)).json() })
+  const lemon = await turn(opening("lemon"))
+  const lime = await turn(opening("lime"))
+  // Resuming lemon's conversation makes it the most recently used, so a third one removes lime's.
+  const lemonNext = await turn(after(lemon.body, lemon.reply, "Again?"))
+  await turn(opening("melon"))
+  assert.ok(await removed(conversations[1].directory))
+  assert.ok(fs.existsSync(conversations[0].directory))
+  await turn(after(lemonNext.body, lemonNext.reply, "Once more?"))
+  await turn(after(lime.body, lime.reply, "Again?"))
+  assert.deepEqual(kit.tuiRuns.map(run => run.resume?.directory), [undefined, undefined,
+    conversations[0].directory, undefined, conversations[0].directory, undefined])
+
+  const off = await createBridgeKit({ env: { AGY_BRIDGE_MAX_CONVERSATIONS: "0" },
+    runTui: (_file, args) => answerKept(off, [], args) })
+  t.after(() => off.dispose())
+  const reply = await (await off.request(opening("lemon"))).json()
+  await off.request(after(opening("lemon"), reply, "Again?"))
+  assert.deepEqual(off.tuiRuns.map(run => [run.keep, run.resume]), [[false, undefined], [false, undefined]])
 })
 
 test("the cached native catalog selects exact model IDs in the PTY command", async t => {

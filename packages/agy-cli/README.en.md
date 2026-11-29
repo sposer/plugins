@@ -94,16 +94,24 @@ back off for 10 minutes at first, doubling up to six hours.
 
 ## Native TUI
 
-- **Turns and isolation**: Each new user turn starts a temporary agy terminal
-  and replays the whole history. A prompt over the byte budget returns HTTP 400
+- **Turns and isolation**: Each new user turn starts a temporary agy terminal.
+  When the client continues after a reply it read from the previous turn, the
+  plugin resumes that turn's native conversation and sends only the new
+  messages. Any other request, including an edited or compacted history,
+  starts a new conversation and replays the whole history. If a resumed
+  conversation fails before agy records the prompt, the plugin replays the
+  whole history once; a failure after that returns the error. The plugin keeps
+  up to 64 completed conversations, evicting the least recently used, and
+  keeps none across a restart. A prompt over the byte budget returns HTTP 400
   with `context_length_exceeded` so the client can compact its history and
   retry; the plugin does not cut it. agy trims the prompt's outer whitespace
   and drops format, private-use and unassigned characters, among others,
   before the model sees it. The terminal uses a
   separate home and working directory, without loading your usual settings or
-  MCP configuration. The plugin cleans up the process and temporary directory
-  when the turn ends. Control characters in the history reach the editor as
-  Unicode control pictures such as `␛`, as plain text.
+  MCP configuration. The plugin cleans up the process when the turn ends, and
+  the temporary directory of any conversation it does not keep. Control
+  characters in the history reach the editor as Unicode control pictures such
+  as `␛`, as plain text.
 - **Tools**: A private MCP connection forwards agy's native tool calls to the
   client for execution. agy sends calls one at a time. Each matching
   `tool_result` continues the same native turn. If a tool returns an image,
@@ -158,6 +166,7 @@ extract the text another way.
 | `AGY_BRIDGE_TURN_TIMEOUT_MS` | 300000 | Longest time in milliseconds a native turn may go without a new transcript entry, excluding waits for tool results |
 | `AGY_BRIDGE_TOOL_TIMEOUT_MS` | 1800000 | Longest time in milliseconds a native turn waits for one client tool result |
 | `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | Byte limit for one native prompt; a larger one returns HTTP 400 `context_length_exceeded`. Keep it below the roughly 192 KiB at which agy 1.5.19 cuts a request itself |
+| `AGY_BRIDGE_MAX_CONVERSATIONS` | 64 | Maximum number of completed native conversations kept for resumption, about 1.3 MB each; `0` replays the whole history every turn |
 | `AGY_BRIDGE_THINKING` | on | Set to `0` to omit `thinking` blocks; to disable for one request, send `thinking: { "type": "disabled" }` |
 | `AGY_BRIDGE_EFFORT` | unset | Force a thinking level: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | Total time budget for a usage query in milliseconds, capped at 18000 |

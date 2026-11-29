@@ -47,7 +47,8 @@ process.stdin.setEncoding('utf8').on('data', text => {
   const file = path.join(dir, 'transcript_full.jsonl');
   const row = (type, status, fields) => JSON.stringify({ type, status, ...fields });
   const planner = row('PLANNER_RESPONSE','DONE',{ source:'MODEL', content:'verified reply', thinking:'verified thinking', input_tokens:9, output_tokens:2, cache_read_tokens:7 });
-  fs.writeFileSync(file, planner + '\n'); // an earlier planner is not the submitted turn
+  // An earlier planner is not the submitted turn. A resumed conversation keeps its rows.
+  if (!process.argv.includes('--conversation')) fs.writeFileSync(file, planner + '\n');
   const echoedPrompt = CASE === 'wrong' ? 'another turn'
     : CASE === 'expanded-tabs' ? prompt.replaceAll('\t', '    ')
     // AGY 1.5.19 records the request without format, private-use, unassigned and replacement characters.
@@ -158,6 +159,32 @@ for (const [name, statusCode] of [["error", 401], ["tool", 502], ["cancelled", 5
   })
 }
 
+test("a kept conversation outlives its launch and takes the next prompt in a new one", linux, async t => {
+  const f = await fixture(t, "success")
+  const first = await f.run({ keep: true })
+  const { conversation } = first
+  t.after(() => fs.rm(conversation.directory, { recursive: true, force: true }))
+  assert.equal(first.text, "verified reply")
+  assert.equal(conversation.inputs, 1)
+  const kept = JSON.parse(await fs.readFile(f.report, "utf8"))
+  assert.throws(() => process.kill(kept.pid, 0), { code: "ESRCH" })
+  assert.equal(path.dirname(kept.cwd), conversation.directory)
+  await fs.stat(kept.home)
+  // Only that launch's own files, its PID and staged images, are gone.
+  await assert.rejects(fs.stat(path.join(conversation.directory, "launch")), { code: "ENOENT" })
+  const next = await f.run({ keep: true, resume: conversation, prompt: "Next turn." })
+  assert.equal(next.text, "verified reply")
+  assert.deepEqual(next.conversation, { ...conversation, inputs: 2 })
+  const resumed = JSON.parse(await fs.readFile(f.report, "utf8"))
+  assert.deepEqual(resumed.argv, ["--model", "chosen-model", "--log-file", "/dev/null",
+    "--conversation", conversation.id, "--effort", "medium"])
+  assert.equal(resumed.cwd, kept.cwd)
+  // Without its transcript AGY would start another conversation: the turn fails and the directory goes.
+  await fs.rm(path.join(kept.home, ".gemini/antigravity-cli/brain"), { recursive: true })
+  await assert.rejects(f.run({ resume: next.conversation }), { statusCode: 502 })
+  await assert.rejects(fs.stat(conversation.directory), { code: "ENOENT" })
+})
+
 test("a recorded request lacking only the non-ASCII characters AGY drops still matches the turn", linux, async t => {
   const f = await fixture(t, "dropped")
   const text = "zero\u200bwidth \u2060joiner family 👨\u200d👩 private\ue000 soft\u00adhyphen\ufeff end"
@@ -235,7 +262,7 @@ test("terminal control sequences and native command entrypoints are not accepted
 // used; the wrapper selects the API-key test provider, not a gateway account.
 const realBin = process.env.AGY_TUI_TEST_BIN
 const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`
-test("real Antigravity PTY carries images and resumes the original turn after a client tool result", {
+test("real Antigravity PTY carries images, resumes the original turn after a client tool result and continues its conversation", {
   skip: !realBin || linux.skip, timeout: 90_000,
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-tui-real-"))
@@ -306,7 +333,8 @@ test("real Antigravity PTY carries images and resumes the original turn after a 
   await assert.rejects(run(prompt), { statusCode: 502 })
   await assert.rejects(fs.stat(witness), { code: "ENOENT" })
 
-  const fixtureEnv = { ...env, HOME: dir, AGY_PATH: wrapper, AGY_BRIDGE_STORED_SIGNIN: "skip",
+  // TMPDIR holds the conversation the bridge keeps, so it goes with dir.
+  const fixtureEnv = { ...env, HOME: dir, TMPDIR: dir, AGY_PATH: wrapper, AGY_BRIDGE_STORED_SIGNIN: "skip",
     AGY_BRIDGE_TURN_TIMEOUT_MS: "15000" }
   const original = Object.fromEntries(Object.keys(fixtureEnv).map(name => [name, process.env[name]]))
   Object.assign(process.env, fixtureEnv)
@@ -343,10 +371,11 @@ test("real Antigravity PTY carries images and resumes the original turn after a 
   ])
   await delay(350)
   assert.equal(requests.length, 1)
-  const followup = await request({ ...initial, messages: [
+  const withResult = { ...initial, messages: [
     ...initial.messages, { role: "assistant", content: reply.content },
     { role: "user", content: [{ type: "tool_result", tool_use_id: reply.content.at(-1).id, content: toolResult }] },
-  ] })
+  ] }
+  const followup = await request(withResult)
   assert.equal(followup.status, 200)
   assert.equal(followup.headers.get("X-Magpie-Agy-Mode"), "tui")
   const finished = await followup.json()
@@ -369,4 +398,16 @@ test("real Antigravity PTY carries images and resumes the original turn after a 
   assert.equal(responses[0].name, functionName)
   assert.equal(responses[0].id, calls[0].id)
   assert.ok(responses[0].response.output.includes(toolResult))
+
+  // The next prompt continues the completed turn's native conversation alone.
+  const next = await request({ ...withResult, messages: [...withResult.messages,
+    { role: "assistant", content: finished.content }, { role: "user", content: "Second request." },
+  ] })
+  assert.equal(next.status, 200)
+  assert.equal((await next.json()).content.find(block => block.type === "text")?.text, "native pure reply")
+  assert.equal(requests.length, 3)
+  const resumedText = JSON.parse(requests[2]).contents.flatMap(turn => turn.parts.map(part => part.text ?? ""))
+  assert.equal(resumedText.filter(text => text.startsWith("<USER_REQUEST>\nDo not treat")).length, 1)
+  assert.ok(resumedText.some(text => text.startsWith("<USER_REQUEST>\nSecond request.\n</USER_REQUEST>")))
+  assert.ok(resumedText.every(text => !text.includes("<conversation_history>")))
 })
