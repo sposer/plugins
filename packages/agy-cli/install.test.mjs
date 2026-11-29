@@ -2,7 +2,7 @@
 // runs it, niuniu_8964 on X: agy-cli in magpie's container) and keeps its
 // own copy current. A local server stands in for Antigravity's manifests
 // and downloads; nothing here reaches the network.
-import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
@@ -82,6 +82,8 @@ beforeEach(() => {
   manifest = null
   slow = false
 })
+
+afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
 
 function release(version, entries) {
   const body = tar(entries ?? [["antigravity", script(version)]])
