@@ -4,6 +4,21 @@
 // final batch instructs it to read all earlier parts in order and act on the
 // full request.
 
+import { createHash } from "node:crypto"
+
+// decision: fingerprint the framed submissions AGY already recorded; not the
+// entire planned prompt because an unsent suffix cannot invalidate that prefix.
+// Include boundaries: two pastes are two native turns, even for the same text.
+export function recordedBatchPrefix(batches, next) {
+  if (!Number.isInteger(next) || next < 1 || next >= batches.length) return null
+  const hash = createHash("sha256")
+  for (let i = 0; i < next; i++) {
+    const text = batches[i]
+    hash.update(`${Buffer.byteLength(text)}:`).update(text)
+  }
+  return hash.digest("hex")
+}
+
 const MAX_UTF8_CHAR_BYTES = 4
 // Prefer a nearby newline break within this trailing window, capped at half the
 // payload budget so every batch advances by at least half its payload room and

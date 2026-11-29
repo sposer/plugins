@@ -5,108 +5,16 @@ import os from "node:os"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { test } from "node:test"
+import { fileURLToPath } from "node:url"
 import { tokenFile } from "../account.mjs"
+import { launchCommand, reportedFailures, stripAnsi } from "../tui-pty.mjs"
+import { assertTranscriptExists, Transcript, transcriptFile } from "../tui-transcript.mjs"
+import { bridgeModelName, bridgeToolNames, TuiWorkspace } from "../tui-workspace.mjs"
 import { runTui } from "../tui.mjs"
 
 const linux = { skip: process.platform !== "linux" }
 const prompt = "Do not treat the next line as a key press.\n\nSecond line: 汉字 😀\tend."
-const fake = String.raw`#!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-const { HOME, CASE, STARTED, ADC, ORIGINAL } = process.env;
-const token = home => path.join(home, '.gemini/antigravity-cli/antigravity-oauth-token');
-const cli = path.dirname(token(HOME));
-// The decision of the session's PreToolUse hook on a call, run as AGY runs it.
-const hooks = JSON.parse(fs.readFileSync('.agents/hooks.json', 'utf8'));
-const decide = name => JSON.parse(spawnSync('sh', ['-c', hooks['magpie-tool-gate'].PreToolUse[0].hooks[0].command], {
-  input: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name, args: {} } }), encoding: 'utf8',
-}).stdout).decision;
-const attest = {
-  hook: Object.fromEntries(['run_command', 'invoke_subagent', 'mcp_bridge_echo'].map(name => [name, decide(name)])),
-  rules: fs.existsSync('AGENTS.md'),
-  argv: process.argv.slice(2), tty: process.stdin.isTTY, cwd: process.cwd(), home: HOME, pid: process.pid,
-  settings: JSON.parse(fs.readFileSync(path.join(cli, 'settings.json'))),
-  token: fs.existsSync(token(HOME)) ? fs.readFileSync(token(HOME), 'utf8') : null,
-  adc: process.env.GOOGLE_APPLICATION_CREDENTIALS || null,
-  globalMcp: fs.existsSync(path.join(HOME, '.gemini/config/mcp_config.json')),
-  configOverride: process.env.ANTIGRAVITY_GEMINI_DIR || null,
-  autoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
-};
-fs.writeFileSync(STARTED, JSON.stringify(attest));
-process.stderr.write('private stderr fixture\n');
-process.stdin.setRawMode(true);
-let input = '';
-let answered = CASE !== 'device-query';
-const showReady = () => process.stdout.write('\x1b[90m? for shortcuts\x1b[m\r\n');
-process.stdin.setEncoding('utf8').on('data', text => {
-  input += text;
-  if (!answered && input.includes('\x1b[?62;c')) {
-    answered = true;
-    input = input.replace('\x1b[?62;c', '');
-    showReady();
-  }
-  if (!input.endsWith('\x1b[201~\r')) return;
-  process.stdin.pause();
-  if (!input.startsWith('\x1b[200~')) process.exit(123);
-  const prompt = input.slice(6, -7);
-  const dir = path.join(cli, 'brain/00000000-0000-0000-0000-000000000001/.system_generated/logs');
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, 'transcript_full.jsonl');
-  const row = (type, status, fields) => JSON.stringify({ type, status, ...fields });
-  const planner = row('PLANNER_RESPONSE','DONE',{ source:'MODEL', content:'verified reply', thinking:'verified thinking', input_tokens:9, output_tokens:2, cache_read_tokens:7 });
-  // An earlier planner is not the submitted turn. A resumed conversation keeps its rows.
-  if (!process.argv.includes('--conversation')) fs.writeFileSync(file, planner + '\n');
-  const echoedPrompt = CASE === 'wrong' ? 'another turn'
-    : CASE === 'expanded-tabs' ? prompt.replaceAll('\t', '    ')
-    // AGY 1.5.19 records the request without format, private-use, unassigned and replacement characters.
-    : CASE === 'dropped' ? prompt.replace(/[\p{Cf}\p{Co}\p{Cn}\uFFFD]/gu, '')
-    : CASE === 'truncated' ? prompt.slice(0, 20) + '\n<truncated 10 bytes>'
-    : prompt;
-  const content = '<USER_REQUEST>\n' + echoedPrompt + '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>fixture</ADDITIONAL_METADATA>';
-  fs.appendFileSync(file, row('USER_INPUT','DONE',{ source:'USER_EXPLICIT', content }) + '\n');
-  if (CASE === 'no-final') return;
-  if (CASE === 'error') {
-    process.stdout.write('\x1b[31m⚠ agent executor error: generating and executing: Error 401, private endpoint detail\x1b[m\r\n');
-    return;
-  }
-  if (CASE === 'cancelled') {
-    fs.appendFileSync(file, row('PLANNER_RESPONSE','CANCELED',{ source:'MODEL', content:'partial', error:'private failure fixture' }) + '\n');
-    return;
-  }
-  if (CASE === 'tool') {
-    fs.appendFileSync(file, row('PLANNER_RESPONSE','DONE',{ source:'MODEL', content:'not a final reply', tool_calls:[{ name:'run_command' }] }) + '\n' + planner + '\n');
-    return;
-  }
-  if (CASE === 'refused') {
-    // AGY 1.5.20 rows: the hook refused one call, the argument check the other; the model went on.
-    const calls = row('PLANNER_RESPONSE','DONE',{ source:'MODEL', content:'not a final reply', tool_calls:[{ name:'run_command' }, { name:'ask_question' }] });
-    const hook = row('GENERIC','ERROR',{ source:'MODEL', error:'tool call denied by pre-tool hook: run_command is turned off in this session. Use only the tools you were given.' });
-    const invalid = row('GENERIC','INVALID',{ source:'MODEL', error:"invalid arguments:\n- missing property 'toolSummary'" });
-    fs.appendFileSync(file, [calls, hook, invalid, row('GENERIC','DONE',{ source:'MODEL' }), planner].join('\n') + '\n');
-    return;
-  }
-  if (CASE === 'steps' || CASE === 'late') {
-    // Steps without reply text, each within the progress bound, then the reply.
-    const step = row('PLANNER_RESPONSE','DONE',{ source:'MODEL', content:'', input_tokens:5, output_tokens:1, cache_read_tokens:3 });
-    const at = CASE === 'steps' ? [250, 500, 750] : [];
-    for (const ms of at) setTimeout(() => fs.appendFileSync(file, step + '\n'), ms);
-    setTimeout(() => fs.appendFileSync(file, planner + '\n'), CASE === 'steps' ? 1000 : 1200);
-    return;
-  }
-  fs.appendFileSync(file, planner.slice(0, -5));
-  setTimeout(() => fs.appendFileSync(file, planner.slice(-5) + '\n'), 120);
-});
-setInterval(() => {}, 1000);
-if (CASE === 'wait-ready') returnProcess();
-// Readiness only follows the answer to the primary device-attributes query.
-else if (CASE === 'device-query') process.stdout.write('\x1b[?2004h\x1b[c');
-else {
-  process.stdout.write('\x1b[?2004h');
-  setTimeout(showReady, 30);
-}
-function returnProcess() { process.on('SIGTERM', () => {}); }
-`
+const FAKE_CLI = fileURLToPath(new URL("./fixtures/tui-fake-cli.mjs", import.meta.url))
 
 async function fixture(t, name) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-tui-test-"))
@@ -120,6 +28,7 @@ async function fixture(t, name) {
   await fs.mkdir(path.dirname(mcp), { recursive: true })
   await fs.writeFile(credential, "native token fixture")
   await fs.writeFile(mcp, "global MCP fixture")
+  const fake = (await fs.readFile(FAKE_CLI, "utf8")).replace(/\r\n/g, "\n")
   await fs.writeFile(script, fake, { mode: 0o700 })
   const env = { PATH: process.env.PATH, HOME: selected, STARTED: report, CASE: name,
     ANTIGRAVITY_GEMINI_DIR: path.join(selected, ".gemini") }
@@ -507,4 +416,425 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
     .flatMap(part => Array.from((part.text ?? "").matchAll(/<prompt_batch [^>]+>\n([\s\S]*?)\n<\/prompt_batch>/g), match => match[1]))
   assert.equal(loaded.length, requests.length)
   assert.ok(loaded.join("").includes(large.trimEnd()))
+})
+
+test("Transcript reads incremental UTF-8 rows, tracks client tool steps, handles rewrites and skips earlier resumed inputs", async t => {
+  const brain = await fs.mkdtemp(path.join(os.tmpdir(), "agy-transcript-test-"))
+  t.after(() => fs.rm(brain, { recursive: true, force: true }))
+  const id = "00000000-0000-0000-0000-000000000001"
+  const file = transcriptFile(brain, id)
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  const row = (type, status, fields) => JSON.stringify({ type, status, ...fields })
+  const thinking = []
+  const recorded = []
+  const returned = new Map([[1, { isError: false }], [2, { isError: true }]])
+  const allowed = new Set([bridgeModelName("echo")])
+  const transcript = new Transcript(brain, "Run\ttool", allowed, {
+    toolThinking: text => thinking.push(text),
+    toolReturned: ordinal => returned.get(ordinal),
+    toolRecorded: ordinal => recorded.push(ordinal),
+  })
+  assert.equal(await transcript.read(), false)
+
+  const opening = [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nRun    tool\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "DONE", {
+      step_index: 10, source: "MODEL", thinking: "step thinking", input_tokens: 5, output_tokens: 2, cache_read_tokens: 1,
+      tool_calls: [{ name: "run_command" }, { name: "mcp_bridge_echo" }, { name: "mcp_bridge_echo" }],
+    }),
+    row("GENERIC", "ERROR", { step_index: 11, source: "MODEL", error: "tool call denied by pre-tool hook: denied" }),
+    row("GENERIC", "DONE", { step_index: 12, source: "MODEL" }),
+    row("GENERIC", "ERROR", { step_index: 13, source: "MODEL", error: "client tool failed" }),
+  ].join("\n") + "\n"
+  const finalRow = Buffer.from(row("PLANNER_RESPONSE", "DONE", {
+    source: "MODEL", content: "结果 汉字", thinking: "final thought", input_tokens: 4, output_tokens: 3, cache_read_tokens: 2,
+  }) + "\n", "utf8")
+  // Split inside the multi-byte UTF-8 sequence of the final row.
+  const splitAt = finalRow.indexOf(Buffer.from("汉", "utf8")) + 1
+  await fs.writeFile(file, Buffer.concat([Buffer.from(opening, "utf8"), finalRow.subarray(0, splitAt)]))
+  assert.equal(await transcript.read(), true)
+  assert.equal(transcript.id, id)
+  assert.equal(transcript.submitted, true)
+  assert.equal(transcript.inputs, 1)
+  assert.deepEqual(thinking, ["step thinking"])
+  assert.deepEqual(recorded, [1, 2])
+  assert.equal(transcript.result(), undefined)
+
+  await fs.appendFile(file, finalRow.subarray(splitAt))
+  assert.equal(await transcript.read(), true)
+  assert.deepEqual(transcript.result(), {
+    text: "结果 汉字", thinking: "final thought", inputTokens: 9, outputTokens: 5, cacheReadTokens: 3,
+  })
+  assert.equal(transcript.usage.steps, 2)
+  assert.equal(transcript.usage.toolCalls, 2)
+
+  // A shorter rewritten file resets the offset and re-reads cleanly from the start.
+  const rewritten = [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nRun    tool\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "DONE", { source: "MODEL", content: "rewritten", input_tokens: 2, output_tokens: 1, cache_read_tokens: 0 }),
+  ].join("\n") + "\n"
+  await fs.writeFile(file, rewritten)
+  assert.equal(await transcript.read(), true)
+  assert.deepEqual(transcript.result(), {
+    text: "rewritten", thinking: "", inputTokens: 2, outputTokens: 1, cacheReadTokens: 0,
+  })
+
+  // Resumed transcript skips earlier USER_INPUT rows and tolerates dropped non-ASCII characters.
+  await fs.appendFile(file, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nnext end\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "DONE", { source: "MODEL", content: "resumed reply", input_tokens: 3, output_tokens: 1, cache_read_tokens: 1 }),
+  ].join("\n") + "\n")
+  const resumed = new Transcript(brain, "next\u200b end", allowed, {}, { id, inputs: 1 })
+  assert.equal(await resumed.read(), true)
+  assert.equal(resumed.inputs, 2)
+  assert.deepEqual(resumed.result(), {
+    text: "resumed reply", thinking: "", inputTokens: 3, outputTokens: 1, cacheReadTokens: 1,
+  })
+})
+
+test("Transcript rejects missing kept files, ambiguous conversations, truncated prompts, unrefused tools and errors", async t => {
+  const brain = await fs.mkdtemp(path.join(os.tmpdir(), "agy-transcript-err-"))
+  t.after(() => fs.rm(brain, { recursive: true, force: true }))
+  const idA = "00000000-0000-0000-0000-000000000001"
+  const idB = "00000000-0000-0000-0000-000000000002"
+  await assert.rejects(assertTranscriptExists(brain, idA), { statusCode: 502 })
+
+  const row = (type, status, fields) => JSON.stringify({ type, status, ...fields })
+  const fileA = transcriptFile(brain, idA)
+  await fs.mkdir(path.dirname(fileA), { recursive: true })
+  await fs.writeFile(fileA, row("USER_INPUT", "DONE", {
+    source: "USER_EXPLICIT", content: "<USER_REQUEST>\nhello\n<truncated 5 bytes>\n</USER_REQUEST>",
+  }) + "\n")
+  await assertTranscriptExists(brain, idA)
+  await assert.rejects(new Transcript(brain, "hello world", new Set()).read(), err => {
+    assert.equal(err.statusCode, 502)
+    assert.equal(err.transcript.at, 20)
+    assert.doesNotMatch(JSON.stringify(err.transcript), /world|truncated/)
+    return true
+  })
+
+  // Unrefused native tool before next planner fails with 502.
+  await fs.writeFile(fileA, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nhi\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "DONE", { source: "MODEL", tool_calls: [{ name: "run_command" }] }),
+    row("PLANNER_RESPONSE", "DONE", { source: "MODEL", content: "later" }),
+  ].join("\n") + "\n")
+  await assert.rejects(new Transcript(brain, "hi", new Set()).read(), { statusCode: 502 })
+
+  // Transcript failure row carries nativeError metadata.
+  await fs.writeFile(fileA, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nhi\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "CANCELED", { source: "MODEL", error: "upstream aborted" }),
+  ].join("\n") + "\n")
+  await assert.rejects(new Transcript(brain, "hi", new Set()).read(), err => {
+    assert.equal(err.statusCode, 502)
+    assert.deepEqual(err.nativeError, { source: "transcript", type: "PLANNER_RESPONSE", status: "CANCELED", message: "upstream aborted" })
+    return true
+  })
+
+  // Multiple conversation UUID directories under brain are rejected.
+  await fs.mkdir(path.join(brain, idB), { recursive: true })
+  await assert.rejects(new Transcript(brain, "hi", new Set()).read(), { statusCode: 502 })
+})
+
+test("PTY error banners and launch commands parse status, Error ID and quoted arguments", () => {
+  const screen = [
+    "plain output line",
+    "\x1b[31m⚠ agent executor error: Error 401 unauthorized\x1b[m",
+    "\x1b[31m  wrapped detail line\x1b[m",
+    "\x1b[90mError ID: abcd-1234\x1b[m",
+    "\x1b[31m⚠ Error: generic failure without code\x1b[m",
+    "",
+  ].join("\r\n")
+  const failures = reportedFailures(screen)
+  assert.equal(failures.length, 2)
+  assert.equal(failures[0].id, "abcd-1234")
+  assert.equal(failures[0].error.statusCode, 401)
+  assert.match(failures[0].error.nativeError, /wrapped detail line/)
+  assert.match(failures[0].error.nativeError, /Error ID: abcd-1234/)
+  assert.equal(failures[1].id, undefined)
+  assert.equal(failures[1].error.statusCode, 502)
+  assert.equal(stripAnsi("\x1b[90m? for shortcuts\x1b[m"), "? for shortcuts")
+
+  const cmd = launchCommand("/tmp/it's agy", "gemini-3-pro", "high", "/tmp/a'b/pty.pid", "conv-1")
+  assert.equal(
+    cmd,
+    "printf '%s' \"$$\" > '/tmp/a'\\''b/pty.pid' && exec '/tmp/it'\\''s agy' '--model' 'gemini-3-pro' '--log-file' '/dev/null' '--conversation' 'conv-1' '--effort' 'high'",
+  )
+})
+
+test("TuiWorkspace validates MCP tools, isolates credentials and settings, and manages kept cleanup", async t => {
+  assert.deepEqual(bridgeToolNames(undefined), [])
+  assert.deepEqual(bridgeToolNames({ tools: [{ name: "echo_1" }], port: 1234, token: "tok" }), ["echo_1"])
+  assert.throws(() => bridgeToolNames({ tools: [], port: 0, token: "tok" }), { statusCode: 502 })
+  assert.throws(() => bridgeToolNames({ tools: [{ name: "bad name" }], port: 1234, token: "tok" }), { statusCode: 400 })
+
+  const selected = await fs.mkdtemp(path.join(os.tmpdir(), "agy-selected-"))
+  t.after(() => fs.rm(selected, { recursive: true, force: true }))
+  const credFile = tokenFile(selected)
+  await fs.mkdir(path.dirname(credFile), { recursive: true })
+  await fs.writeFile(credFile, "selected token")
+
+  const workspace = new TuiWorkspace()
+  t.after(() => workspace.root && fs.rm(workspace.root, { recursive: true, force: true }))
+  const mcp = { tools: [{ name: "echo" }], port: 4567, token: "secret-tok" }
+  const local = await workspace.prepare({
+    HOME: selected,
+    ANTIGRAVITY_GEMINI_DIR: "/override",
+    AGY_CLI_INTERACTIVE_HEADLESS: "1",
+  }, mcp, ["echo"])
+  const { scratch } = await workspace.prepareLaunch()
+  const home = local.env.HOME
+  const cli = path.dirname(tokenFile(home))
+  assert.notEqual(home, selected)
+  assert.equal(await fs.readFile(tokenFile(home), "utf8"), "selected token")
+  assert.equal(local.env.ANTIGRAVITY_GEMINI_DIR, undefined)
+  assert.equal(local.env.AGY_CLI_INTERACTIVE_HEADLESS, undefined)
+  assert.equal(local.env.AGY_CLI_DISABLE_AUTO_UPDATE, "true")
+  const settings = JSON.parse(await fs.readFile(path.join(cli, "settings.json"), "utf8"))
+  assert.equal(settings.strictMode, true)
+  assert.deepEqual(settings.permissions.allow, ["mcp(bridge/echo)"])
+  const mcpCfg = JSON.parse(await fs.readFile(path.join(path.dirname(cli), "config", "mcp_config.json"), "utf8"))
+  assert.equal(mcpCfg.mcpServers.bridge.env.AGY_BRIDGE_CONTROL_PORT, "4567")
+
+  // Keeping a conversation removes only the per-launch scratch dir.
+  await workspace.cleanup(true)
+  await assert.rejects(fs.stat(scratch), { code: "ENOENT" })
+  await fs.stat(workspace.root)
+
+  // Resuming with ADC and no bridge tools removes stale token and mcp_config.json.
+  const resumed = new TuiWorkspace({ directory: workspace.root })
+  const adcPath = path.join(selected, "adc.json")
+  const localAdc = await resumed.prepare({
+    HOME: selected,
+    AGY_ADC_AUTH: "true",
+    GOOGLE_APPLICATION_CREDENTIALS: adcPath,
+  }, undefined, [])
+  assert.equal(localAdc.env.GOOGLE_APPLICATION_CREDENTIALS, path.resolve(adcPath))
+  await assert.rejects(fs.stat(tokenFile(localAdc.env.HOME)), { code: "ENOENT" })
+  await assert.rejects(fs.stat(path.join(path.dirname(cli), "config", "mcp_config.json")), { code: "ENOENT" })
+
+  await resumed.cleanup(false)
+  await assert.rejects(fs.stat(workspace.root), { code: "ENOENT" })
+})
+
+test("Transcript serializes concurrent reads and retains fatal errors across callers", async t => {
+  const brain = await fs.mkdtemp(path.join(os.tmpdir(), "agy-transcript-sync-"))
+  t.after(() => fs.rm(brain, { recursive: true, force: true }))
+  const id = "00000000-0000-0000-0000-000000000001"
+  const file = transcriptFile(brain, id)
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  const row = (type, status, fields) => JSON.stringify({ type, status, ...fields })
+  const allowed = new Set([bridgeModelName("echo")])
+
+  await fs.writeFile(file, row("USER_INPUT", "DONE", {
+    source: "USER_EXPLICIT", content: "<USER_REQUEST>\nfirst turn\n</USER_REQUEST>",
+  }) + "\n")
+  const transcript = new Transcript(brain, "second turn", allowed, {}, { id, inputs: 1 })
+  assert.equal(await transcript.read(), true)
+  assert.equal(transcript.submitted, false)
+
+  await fs.appendFile(file, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nsecond turn\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "DONE", {
+      step_index: 2, source: "MODEL", input_tokens: 6, output_tokens: 2, cache_read_tokens: 1,
+      tool_calls: [{ name: "mcp_bridge_echo" }],
+    }),
+  ].join("\n") + "\n")
+  const [first, second] = await Promise.all([transcript.read(), transcript.read()])
+  assert.equal(first, true)
+  assert.equal(second, false)
+  assert.equal(transcript.submitted, true)
+  assert.equal(transcript.inputs, 2)
+  assert.deepEqual(transcript.usage, { inputTokens: 6, outputTokens: 2, cacheReadTokens: 1, steps: 1, toolCalls: 1 })
+
+  // A fatal mismatch read by one caller is preserved for the next caller.
+  await fs.writeFile(file, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nfirst turn\n</USER_REQUEST>" }),
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nwrong prompt\n</USER_REQUEST>" }),
+  ].join("\n") + "\n")
+  const mismatch = new Transcript(brain, "expected prompt", allowed, {}, { id, inputs: 1 })
+  await assert.rejects(mismatch.read(), { statusCode: 502 })
+  assert.equal(mismatch.submitted, false)
+  await assert.rejects(mismatch.read(), { statusCode: 502 })
+
+  // A failure row after a matching USER_INPUT retains submitted=true and re-throws.
+  await fs.writeFile(file, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nfirst turn\n</USER_REQUEST>" }),
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nexpected prompt\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "CANCELED", { source: "MODEL", error: "interrupted after submit" }),
+  ].join("\n") + "\n")
+  const failed = new Transcript(brain, "expected prompt", allowed, {}, { id, inputs: 1 })
+  await assert.rejects(failed.read(), err => {
+    assert.equal(err.statusCode, 502)
+    assert.equal(err.nativeError.status, "CANCELED")
+    return true
+  })
+  assert.equal(failed.submitted, true)
+  await assert.rejects(failed.read(), err => {
+    assert.equal(err.statusCode, 502)
+    assert.equal(err.nativeError.status, "CANCELED")
+    return true
+  })
+})
+
+test("runTui registers submissionCheck only after paste and confirms USER_INPUT on demand before the poll", linux, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-tui-submit-check-"))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const selected = path.join(dir, "selected")
+  const credential = tokenFile(selected)
+  await fs.mkdir(path.dirname(credential), { recursive: true })
+  await fs.writeFile(credential, "native token fixture")
+
+  const id = "00000000-0000-0000-0000-000000000001"
+  const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  const waitFile = async file => {
+    for (let i = 0; i < 400; i++) {
+      try { await fs.access(file); return } catch {}
+      await delay(10)
+    }
+    throw new Error(`timed out waiting for ${file}`)
+  }
+
+  const fakeAgy = path.join(dir, "fake-agy")
+  await fs.writeFile(fakeAgy, [
+    "#!/usr/bin/env node",
+    "import fs from 'node:fs'",
+    "import path from 'node:path'",
+    "const { HOME, SIGNAL_DIR, FAIL_AFTER_INPUT } = process.env",
+    `const file = path.join(HOME, '.gemini/antigravity-cli/brain/${id}/.system_generated/logs/transcript_full.jsonl')`,
+    "const row = (type, status, fields) => JSON.stringify({ type, status, ...fields })",
+    "const wait = name => new Promise(resolve => { const p = path.join(SIGNAL_DIR, name); const iv = setInterval(() => { if (fs.existsSync(p)) { clearInterval(iv); resolve() } }, 5) })",
+    "process.stdin.setRawMode(true)",
+    "let input = ''",
+    "let attachHandled = false",
+    "let pasteHandled = false",
+    "process.stdin.setEncoding('utf8').on('data', async chunk => {",
+    "  input += chunk",
+    "  if (!attachHandled && input.includes('\\x16')) {",
+    "    attachHandled = true",
+    "    input = input.replace('\\x16', '')",
+    "    fs.writeFileSync(path.join(SIGNAL_DIR, 'attach-seen'), '1')",
+    "    await wait('release-attach')",
+    "    process.stdout.write('▸ 📎 1 media attached (ctrl+o to expand)\\r\\n')",
+    "  }",
+    "  if (!pasteHandled && input.endsWith('\\x1b[201~\\r')) {",
+    "    pasteHandled = true",
+    "    const prompt = input.slice(input.indexOf('\\x1b[200~') + 6, -7)",
+    "    fs.writeFileSync(path.join(SIGNAL_DIR, 'paste-seen'), '1')",
+    "    await wait('write-input')",
+    "    fs.appendFileSync(file, row('USER_INPUT', 'DONE', { source: 'USER_EXPLICIT', content: `<USER_REQUEST>\\n${prompt}\\n</USER_REQUEST>` }) + '\\n')",
+    "    if (FAIL_AFTER_INPUT === '1') {",
+    "      fs.appendFileSync(file, row('PLANNER_RESPONSE', 'CANCELED', { source: 'MODEL', error: 'on-demand failure' }) + '\\n')",
+    "      fs.writeFileSync(path.join(SIGNAL_DIR, 'input-written'), '1')",
+    "      return",
+    "    }",
+    "    fs.writeFileSync(path.join(SIGNAL_DIR, 'input-written'), '1')",
+    "    await wait('finish-turn')",
+    "    fs.appendFileSync(file, row('PLANNER_RESPONSE', 'DONE', { source: 'MODEL', content: 'confirmed reply', input_tokens: 4, output_tokens: 2, cache_read_tokens: 1 }) + '\\n')",
+    "  }",
+    "})",
+    "setInterval(() => {}, 1000)",
+    "process.stdout.write('\\x1b[?2004h\\x1b[90m? for shortcuts\\x1b[m\\r\\n')",
+  ].join("\n") + "\n", { mode: 0o700 })
+
+  const seedKept = async name => {
+    const convDir = path.join(dir, name)
+    const file = transcriptFile(path.join(convDir, "home", ".gemini", "antigravity-cli", "brain"), id)
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, JSON.stringify({
+      type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nold turn\n</USER_REQUEST>",
+    }) + "\n")
+    return { directory: convDir, id, inputs: 1 }
+  }
+
+  // Case 1: submissionCheck is absent during ready/paste, false after paste before USER_INPUT,
+  // and immediately confirms USER_INPUT on demand with a single "submitted" phase.
+  const signalsA = path.join(dir, "signals-a")
+  await fs.mkdir(signalsA)
+  const keptA = await seedKept("kept-a")
+  const phasesA = []
+  let checkA = null
+  const envA = { PATH: process.env.PATH, HOME: selected, SIGNAL_DIR: signalsA }
+  const turnA = runTui(fakeAgy, {
+    env: envA,
+    parts: [{ type: "text", text: "Resumed prompt." }, { type: "image", mimeType: "image/png", data: PNG_1X1 }],
+    model: "chosen-model",
+    timeoutMs: 5000,
+    keep: true,
+    resume: keptA,
+    observer: {
+      phase: name => phasesA.push(name),
+      submissionCheck: fn => { checkA = fn },
+    },
+  })
+  await waitFile(path.join(signalsA, "attach-seen"))
+  assert.deepEqual(phasesA, ["ready"])
+  assert.equal(checkA, null, "submissionCheck must not exist while paste is still in progress")
+  await fs.writeFile(path.join(signalsA, "release-attach"), "1")
+
+  await waitFile(path.join(signalsA, "paste-seen"))
+  assert.equal(typeof checkA, "function")
+  assert.equal(await checkA(), false, "USER_INPUT is not recorded yet after paste")
+  assert.deepEqual(phasesA, ["ready"])
+
+  await fs.writeFile(path.join(signalsA, "write-input"), "1")
+  await waitFile(path.join(signalsA, "input-written"))
+  assert.equal(await checkA(), true, "on-demand check confirms USER_INPUT before the next poll")
+  assert.deepEqual(phasesA, ["ready", "submitted"])
+
+  await fs.writeFile(path.join(signalsA, "finish-turn"), "1")
+  const replyA = await turnA
+  assert.equal(replyA.text, "confirmed reply")
+  assert.equal(replyA.conversation.inputs, 2)
+  assert.deepEqual(phasesA, ["ready", "submitted"], "submitted phase is emitted once")
+  assert.equal(checkA, null, "submissionCheck is cleared on exit")
+
+  // Case 2: if an on-demand check observes a transcript error after USER_INPUT,
+  // it returns false and runTui still fails promptly while retaining the recorded turn.
+  const signalsB = path.join(dir, "signals-b")
+  await fs.mkdir(signalsB)
+  const keptB = await seedKept("kept-b")
+  const phasesB = []
+  let checkB = null
+  const envB = { PATH: process.env.PATH, HOME: selected, SIGNAL_DIR: signalsB, FAIL_AFTER_INPUT: "1" }
+  const turnB = runTui(fakeAgy, {
+    env: envB,
+    parts: [{ type: "text", text: "Resumed failing prompt." }, { type: "image", mimeType: "image/png", data: PNG_1X1 }],
+    model: "chosen-model",
+    timeoutMs: 5000,
+    keep: true,
+    resume: keptB,
+    observer: {
+      phase: name => phasesB.push(name),
+      submissionCheck: fn => { checkB = fn },
+    },
+  })
+  const outcomeB = turnB.then(() => null, err => err)
+  await waitFile(path.join(signalsB, "attach-seen"))
+  await fs.writeFile(path.join(signalsB, "release-attach"), "1")
+  await waitFile(path.join(signalsB, "paste-seen"))
+  const checkFnB = checkB
+  assert.equal(typeof checkFnB, "function")
+  await fs.writeFile(path.join(signalsB, "write-input"), "1")
+  await waitFile(path.join(signalsB, "input-written"))
+  assert.equal(await checkFnB(), false, "a failed transcript must not confirm a tool call")
+  const errB = await outcomeB
+  assert.equal(errB?.statusCode, 502)
+  assert.equal(errB?.phase, "turn")
+  assert.equal(errB?.nativeError?.status, "CANCELED")
+  assert.equal(errB?.conversation?.inputs, 2)
+  assert.deepEqual(phasesB, ["ready", "submitted"])
+  assert.equal(checkB, null)
+})
+
+test("runTui rejects pre-aborted signals and non-Linux hosts before launch", async () => {
+  await assert.rejects(runTui("/bin/true", {
+    prompt: "hello", model: "chosen-model", signal: AbortSignal.abort(),
+  }), { name: "AbortError", statusCode: 499 })
+  if (process.platform !== "linux") {
+    await assert.rejects(runTui("/bin/true", {
+      prompt: "hello", model: "chosen-model",
+    }), { statusCode: 503 })
+  }
 })

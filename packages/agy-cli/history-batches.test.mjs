@@ -1,8 +1,17 @@
 import { expect, test } from "bun:test"
-import { MIN_BATCH_BYTES, batchPrompt, minBatchBytes } from "./history-batches.mjs"
+import { MIN_BATCH_BYTES, batchPrompt, minBatchBytes, recordedBatchPrefix } from "./history-batches.mjs"
 import { parseTuiInput } from "./tui-input.mjs"
 
 const utf8Bytes = text => Buffer.byteLength(text, "utf8")
+
+test("a batch cursor covers exactly the recorded native submissions, including their boundaries", () => {
+  const saved = recordedBatchPrefix(["αb", "c", "old tail"], 2)
+  expect(saved).not.toBeNull()
+  expect(recordedBatchPrefix(["αb", "c", "new", "tail"], 2)).toBe(saved)
+  expect(recordedBatchPrefix(["α", "bc", "new tail"], 2)).not.toBe(saved)
+  expect(recordedBatchPrefix(["αb", "C", "new tail"], 2)).not.toBe(saved)
+  expect(recordedBatchPrefix(["αb", "c"], 2)).toBeNull()
+})
 
 function extractPayload(batch) {
   const open = batch.indexOf("<prompt_batch ")

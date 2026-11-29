@@ -97,8 +97,8 @@ back off for 10 minutes at first, doubling up to six hours.
 - **Turns and isolation**: Each new user turn starts a temporary agy terminal.
   When the client continues after a reply it read from the previous turn, the
   plugin resumes that turn's native conversation and sends only the new
-  messages. Any other request, including an edited or compacted history,
-  starts a new conversation and replays the whole history. If a resumed
+  messages. An edited or compacted history starts a new conversation and
+  replays the whole history. If a resumed
   conversation fails before agy records the prompt, the plugin replays the
   whole history once; a failure after that returns the error. Completed and
   failed conversations whose request was recorded share a least-recently-used
@@ -125,7 +125,11 @@ back off for 10 minutes at first, doubling up to six hours.
   the plugin starts a new native turn with the actual result and attachment.
   A late result cannot reattach to a closed MCP call. If the native
   conversation can still be resumed, the plugin sends the result as a new
-  prompt there; otherwise it replays the result with the history. agy's
+  prompt there; otherwise it replays the result with the history. A client
+  that changes direction while a tool is pending can also continue in that
+  recorded conversation. It must carry the same history and pending call ID;
+  without a result, it must also identify the session and send a new user task.
+  The new input goes to the terminal, not to the old tool socket. agy's
   own tools (commands, files, subagents, questions to the terminal user and
   others) stay in the model's tool list, so every model request carries their
   declarations; the session's PreToolUse hook refuses each such call before it
@@ -222,6 +226,8 @@ extract the text another way.
   or later.
 
 ## Development
+
+To investigate a replay, start with `tui-routing.mjs` for the choice between live delivery, resume and replay, then `request-identity.mjs` for history matching. `tui-turn.mjs` owns a native turn and its tool calls; `tui.mjs` drives the terminal. `index.mjs` is the plugin entry point.
 
 From the repository root:
 
