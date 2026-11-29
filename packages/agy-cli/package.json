@@ -1,6 +1,6 @@
 {
   "name": "@magpie-community/opencode-agy-cli-auth",
-  "version": "0.1.102",
+  "version": "0.1.103",
   "description": "Magpie/OpenCode model provider that runs the local Antigravity CLI in its native interactive terminal on Linux",
   "type": "module",
   "main": "./opencode.mjs",
@@ -12,6 +12,7 @@
     "index.mjs",
     "tui.mjs",
     "tui-input.mjs",
+    "history-batches.mjs",
     "documents.mjs",
     "opencode.mjs",
     "opencode2.mjs",

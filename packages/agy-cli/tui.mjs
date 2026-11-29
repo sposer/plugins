@@ -169,12 +169,22 @@ async function setup(root, env, mcp, toolNames) {
   return { cwd, env: local, brain: path.join(cli, "brain") }
 }
 
-function reportedFailure(screen) {
-  // Match the UI's own error banner, not arbitrary words in model output.
-  const failure = /\x1b\[31m⚠ (?:agent executor error|Error:)[^\r\n]*(?=[\r\n])/i.exec(screen)?.[0]
-  if (!failure) return null
-  const status = Number(/\bError (4\d\d|5\d\d)\b/i.exec(failure)?.[1])
-  return tuiError("the native TUI turn failed", status || 502)
+function reportedFailures(screen) {
+  // Match the UI's own error banners, not arbitrary words in model output.
+  const banners = [...screen.matchAll(/\x1b\[31m⚠ (?:agent executor error|Error:)[^\r\n]*(?=[\r\n])/gi)]
+  return banners.map((match, i) => {
+    const [banner] = match
+    const details = screen.slice(match.index + banner.length, banners[i + 1]?.index)
+    const id = /^\x1b\[90mError ID: ([\da-f-]+)(?=[\x1b\r\n])/mi.exec(details)?.[1]
+    const status = Number(/\bError (4\d\d|5\d\d)\b/i.exec(banner)?.[1])
+    const withoutAnsi = text => text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    const message = withoutAnsi(banner)
+    const wrapped = /^(?:\r?\n\x1b\[31m[^\r\n]+)*/.exec(details)[0]
+    const error = Object.assign(tuiError("the native TUI turn failed", status || 502), {
+      nativeError: `${message}${withoutAnsi(wrapped)}${id ? `\nError ID: ${id}` : ""}`.slice(0, 8192),
+    })
+    return { id, message, error }
+  })
 }
 
 const tokens = (row, key) => Number.isSafeInteger(row[key]) && row[key] >= 0 ? row[key] : 0
@@ -220,7 +230,8 @@ class Transcript {
   #carry = ""
   #request
   #allowedToolCalls
-  #onToolThinking
+  #observer
+  #clientToolSteps
   #thinkingThrough = 0
   // Calls of AGY's own tools that AGY has not yet recorded as refused.
   #refusing = 0
@@ -228,9 +239,9 @@ class Transcript {
   #earlier
   #passed
 
-  constructor(brain, prompt, allowedToolCalls, onToolThinking, resume) {
+  constructor(brain, prompt, allowedToolCalls, observer, resume) {
     this.#brain = brain
-    this.#onToolThinking = onToolThinking
+    this.#observer = observer
     this.#request = expandTabs(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`)
     this.#allowedToolCalls = allowedToolCalls
     if (resume) {
@@ -247,6 +258,7 @@ class Transcript {
     this.#carry = ""
     this.#reply = undefined
     this.#refusing = 0
+    this.#clientToolSteps = new Map()
     this.#passed = 0
     this.submitted = false
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, steps: 0, toolCalls: 0 }
@@ -319,8 +331,22 @@ class Transcript {
       this.#refusing--
       return
     }
+    const ordinal = this.#clientToolSteps.get(row.step_index)
+    if (ordinal !== undefined && row.type === "GENERIC" && row.source === "MODEL") {
+      const returned = this.#observer.toolReturned?.(ordinal)
+      // AGY records a client result with isError as a failed tool step, not
+      // a failed turn. Its model can still proceed with that function response.
+      if (returned && (row.status === "DONE" || (row.status === "ERROR" && returned.isError))) {
+        this.#observer.toolRecorded?.(ordinal)
+        this.#clientToolSteps.delete(row.step_index)
+        return
+      }
+    }
     if (row.error || /^(?:ERROR|FAILED|INVALID|CANCEL(?:L?ED)|ABORTED)$/.test(row.status) || row.type === "ERROR") {
-      throw tuiError("the native TUI turn failed")
+      throw Object.assign(tuiError("the native TUI turn failed"), { nativeError: {
+        source: "transcript", type: row.type, status: row.status,
+        ...(typeof row.error === "string" ? { message: row.error.slice(0, 8192) } : {}),
+      } })
     }
     const planner = row.type === "PLANNER_RESPONSE" && row.source === "MODEL" && row.status === "DONE"
     // A call of AGY's own tools that was not refused before the next step may have run.
@@ -334,7 +360,13 @@ class Transcript {
     }
     if (row.tool_calls?.length) {
       if (!planner || !Array.isArray(row.tool_calls)) throw tuiError("the native TUI requested an unapproved tool")
-      const clientCalls = row.tool_calls.filter(call => this.#allowedToolCalls.has(call?.name)).length
+      let clientCalls = 0
+      for (const [index, call] of row.tool_calls.entries()) {
+        if (!this.#allowedToolCalls.has(call?.name)) continue
+        clientCalls++
+        // AGY records each tool result at the following step indexes in call order.
+        if (Number.isSafeInteger(row.step_index)) this.#clientToolSteps.set(row.step_index + 1 + index, this.usage.toolCalls + clientCalls)
+      }
       this.#refusing += row.tool_calls.length - clientCalls
       // DONE refers to the planner step, not the turn. The MCP request may still be waiting.
       this.#reply = undefined
@@ -344,7 +376,7 @@ class Transcript {
       this.usage.toolCalls += clientCalls
       if (firstCall > this.#thinkingThrough) {
         this.#thinkingThrough = firstCall
-        if (typeof row.thinking === "string" && row.thinking) this.#onToolThinking?.(row.thinking)
+        if (typeof row.thinking === "string" && row.thinking) this.#observer.toolThinking?.(row.thinking)
       }
       return
     }
@@ -408,9 +440,9 @@ async function stop(child, closed, pidFile) {
 // bridge holds one of this turn's tool calls for the client, which is not a
 // lack of progress. observer.progress receives the turn's token totals and call
 // count after new rows, and observer.phase the "ready" and "submitted" milestones.
-// keep leaves the private directory of a completed turn in place and returns
-// it as conversation, which the caller then owns; resume takes one back and
-// continues its native conversation with this turn.
+// keep leaves the private directory of a recorded turn in place on success
+// or failure; the caller owns the returned conversation. resume takes it back
+// and continues its native conversation with this turn.
 export async function runTui(agyPath, {
   prompt, parts, model, effort, signal, timeoutMs = 120_000, env = {}, mcp, observer = {}, keep = false, resume,
 }) {
@@ -422,11 +454,15 @@ export async function runTui(agyPath, {
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw tuiError("invalid TUI timeout", 400)
   const toolNames = bridgeToolNames(mcp)
   const allowedToolCalls = new Set(toolNames.map(bridgeModelName))
-  let root, scratch, child, closed, kept
+  let root, scratch, child, closed, kept, transcript
+  // A redraw can arrive after paste, even if its banner was not in the startup screen window.
+  const oldErrors = new Map(resume?.ptyErrors)
+  const describe = () => ({ directory: root, id: transcript.id, inputs: transcript.inputs,
+    ...(oldErrors.size ? { ptyErrors: [...oldErrors].slice(-16) } : {}) })
   const wake = new AbortController()
   const abort = () => wake.abort()
   signal?.addEventListener("abort", abort, { once: true })
-  let problem
+  let problem, turnFailure
   let phase = "ready"
   let deadline
   const limit = ms => { deadline = performance.now() + ms }
@@ -438,6 +474,7 @@ export async function runTui(agyPath, {
   }[phase], 504), phase === "ready" ? { detail: { ...pty } } : {})
   const check = () => {
     if (signal?.aborted) throw cancelled()
+    if (turnFailure) throw turnFailure
     if (problem) throw problem
     if (performance.now() >= deadline) throw expired()
   }
@@ -478,6 +515,8 @@ export async function runTui(agyPath, {
     child.stdin.on("error", () => { problem ||= tuiError("could not send input to the native TUI"); abort() })
     let ready = false
     let screen = ""
+    let pasted = false
+
     // decision: answer the startup device-attributes query as a terminal does;
     // not leave it unanswered because AGY 1.5.18 reached readiness sooner with
     // the answer. Answers stop before the paste so they never land in the prompt.
@@ -498,11 +537,21 @@ export async function runTui(agyPath, {
         // A query split across chunks is at most three characters long so far.
         queryTail = scan.slice(Math.max(end, scan.length - 3))
       }
-      screen = (screen + chunk).slice(-8192)
+      const painted = screen + chunk
+      screen = painted.slice(-8192)
       pty.pasteMode ||= screen.includes(PASTE_ON)
       if (!ready && pty.pasteMode && screen.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").includes(READY)) ready = true
-      const failure = reportedFailure(screen)
-      if (failure) { problem ||= failure; abort() }
+      for (const { id, message, error } of reportedFailures(painted)) {
+        // decision: compare AGY's error IDs on resume; not its error text
+        // because a repaint and a fresh failure may have identical text.
+        const known = id ? oldErrors.has(id) : [...oldErrors.values()].includes(message)
+        if (resume && !pasted) oldErrors.set(id ?? message, message)
+        else if (!known) {
+          oldErrors.set(id ?? message, message)
+          turnFailure ??= error
+          abort()
+        }
+      }
     })
     while (!ready) await pause(35)
     check()
@@ -514,23 +563,31 @@ export async function runTui(agyPath, {
     // decision: paste via stdin, not --prompt-interactive because argv exposes
     // gateway prompts to other processes running as the same user.
     await input.paste(child.stdin, pause, () => screen.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""))
+    pasted = true
+    screen = ""
     limit(Math.min(SUBMIT_TIMEOUT, timeoutMs))
-    const transcript = new Transcript(local.brain, text, allowedToolCalls, observer.toolThinking, resume)
+    transcript = new Transcript(local.brain, text, allowedToolCalls, observer, resume)
     for (;;) {
-      await transcript.read()
-      check()
+      // Read before checking the PTY error: an error can arrive with the
+      // USER_INPUT row, and that row still establishes the retained turn.
+      try { await transcript.read() } finally {
+        if (transcript.submitted) {
+          observer.phase?.("submitted")
+          phase = "turn"
+        }
+      }
       if (transcript.submitted) break
-      await pause(75)
+      check()
+      await sleep(75)
     }
-    observer.phase?.("submitted")
-    phase = "turn"
     limit(timeoutMs)
     observer.progress?.({ ...transcript.usage })
+    check()
     for (;;) {
       const result = transcript.result()
       if (result) {
         if (!keep) return result
-        kept = { directory: root, id: transcript.id, inputs: transcript.inputs }
+        kept = describe()
         return { ...result, conversation: kept }
       }
       await sleep(75)
@@ -543,20 +600,21 @@ export async function runTui(agyPath, {
       check()
     }
   } catch (err) {
-    // Do not forward native output, filesystem paths, or arbitrary signal reasons.
-    if (err instanceof Error && Number.isInteger(err.statusCode)) throw Object.assign(err, { phase: err.phase ?? phase })
-    throw Object.assign(tuiError("could not run or read the native TUI"), { phase })
+    // decision: retain the original native transcript after a submitted turn;
+    // not replay the client history because the recorded native work still exists.
+    if (keep && transcript?.submitted) kept = describe()
+    const failure = err instanceof Error && Number.isInteger(err.statusCode) ? err : tuiError("could not run or read the native TUI")
+    throw Object.assign(failure, { phase: failure.phase ?? phase, conversation: kept,
+      nativeError: err?.nativeError ?? String(err?.message ?? err).slice(0, 8192) })
   } finally {
     signal?.removeEventListener("abort", abort)
     try {
       if (child) await stop(child, closed, path.join(scratch, "pty.pid"))
-      if (signal?.aborted) throw cancelled()
+      if (signal?.aborted) throw Object.assign(cancelled(), { conversation: kept, phase })
     } catch (err) {
-      kept = undefined
+      if (!err.conversation) kept = undefined
       throw err
     } finally {
-      // A conversation that did not complete this turn is not kept, even a
-      // resumed one. A kept one's launch files go at its next launch at the latest.
       if (kept) await fs.rm(scratch, { force: true, recursive: true }).catch(() => {})
       else if (root) await fs.rm(root, { force: true, recursive: true }).catch(() => {
         throw tuiError("could not clean up the private TUI directory")

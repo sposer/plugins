@@ -100,11 +100,15 @@ back off for 10 minutes at first, doubling up to six hours.
   messages. Any other request, including an edited or compacted history,
   starts a new conversation and replays the whole history. If a resumed
   conversation fails before agy records the prompt, the plugin replays the
-  whole history once; a failure after that returns the error. The plugin keeps
-  up to 64 completed conversations, evicting the least recently used, and
-  keeps none across a restart. A prompt over the byte budget returns HTTP 400
-  with `context_length_exceeded` so the client can compact its history and
-  retry; the plugin does not cut it. agy trims the prompt's outer whitespace
+  whole history once; a failure after that returns the error. Completed and
+  failed conversations whose request was recorded share a least-recently-used
+  cache of 256 entries by default. The cache does not survive a restart. A retry
+  first tries to resume the recorded request. A prompt over the per-submission
+  byte budget is split into successive turns in one native conversation, not
+  clipped. If a recorded batch fails, retrying the same request starts at the
+  next batch. Every batch calls the model; only the last exposes client tools
+  and returns its reply. This does not enlarge the model's context window.
+  agy trims the prompt's outer whitespace
   and drops format, private-use and unassigned characters, among others,
   before the model sees it. The terminal uses a
   separate home and working directory, without loading your usual settings or
@@ -119,8 +123,9 @@ back off for 10 minutes at first, doubling up to six hours.
   client for execution. agy sends calls one at a time. Each matching
   `tool_result` continues the same native turn. If a tool returns an image,
   the plugin starts a new native turn with the actual result and attachment.
-  A result whose native turn has ended, given up its slot or belongs to
-  another session also replays with the history in a new native turn. agy's
+  A late result cannot reattach to a closed MCP call. If the native
+  conversation can still be resumed, the plugin sends the result as a new
+  prompt there; otherwise it replays the result with the history. agy's
   own tools (commands, files, subagents, questions to the terminal user and
   others) stay in the model's tool list, so every model request carries their
   declarations; the session's PreToolUse hook refuses each such call before it
@@ -154,8 +159,8 @@ extract the text another way.
 - The plugin runs up to 16 generation turns at once; set `AGY_BRIDGE_MAX_PROCS`
   to change this. A turn waiting for a client tool result occupies a slot. When
   every slot is taken, the turn whose client has held its tool call longest,
-  beyond 30 seconds, gives up its slot; that client's later result replays in a
-  new native turn.
+  beyond 30 seconds, gives up its slot. A later result follows the tool
+  resumption rules above.
 - The turn timeout bounds how long a native turn may go without a new
   transcript entry. Time spent waiting for a client tool result does not count;
   each tool result has its own wait limit. agy has at most 30 seconds each to
@@ -173,8 +178,8 @@ extract the text another way.
 | `AGY_BRIDGE_MAX_PROCS` | 16 | Maximum number of concurrent generation turns |
 | `AGY_BRIDGE_TURN_TIMEOUT_MS` | 300000 | Longest time in milliseconds a native turn may go without a new transcript entry, excluding waits for tool results |
 | `AGY_BRIDGE_TOOL_TIMEOUT_MS` | 1800000 | Longest time in milliseconds a native turn waits for one client tool result |
-| `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | Byte limit for one native prompt; a larger one returns HTTP 400 `context_length_exceeded`. Keep it below the roughly 192 KiB at which agy 1.5.19 cuts a request itself |
-| `AGY_BRIDGE_MAX_CONVERSATIONS` | 64 | Maximum number of completed native conversations kept for resumption, about 1.3 MB each; `0` replays the whole history every turn |
+| `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | UTF-8 byte budget per submission, including batch markers. Keep it below the roughly 192 KiB at which agy 1.5.19 cuts a request |
+| `AGY_BRIDGE_MAX_CONVERSATIONS` | 256 | Shared retention limit for completed and recorded failed conversations. Each starts at about 1.3 MB and grows with history; `0` disables reuse across requests, not batching within a request |
 | `AGY_BRIDGE_THINKING` | on | Set to `0` to omit `thinking` blocks; to disable for one request, send `thinking: { "type": "disabled" }` |
 | `AGY_BRIDGE_EFFORT` | unset | Force a thinking level: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | Total time budget for a usage query in milliseconds, capped at 18000 |
@@ -182,7 +187,8 @@ extract the text another way.
 | `AGY_BRIDGE_PREFILL` | on | Set to `0` to reject assistant prefill with HTTP 400 |
 | `AGY_BRIDGE_PREFILL_CARRIER_NOTE` | English note | Override the note sent to the model before the prefill text |
 | `AGY_BRIDGE_MCP_TRACE` | unset | Write MCP traffic to the supplied path for debugging |
-| `AGY_BRIDGE_EVENTS` | on | Set to `0` to stop writing `[agy-bridge]` turn events to stderr; events carry no prompts, arguments or results, at most 30 lines a minute |
+| `AGY_BRIDGE_EVENTS` | on | Set to `0` to stop writing `[agy-bridge]` turn events to stderr; at most 30 lines a minute |
+| `AGY_BRIDGE_NATIVE_ERRORS` | off | Set to `1` to include bounded native error detail in turn events. Enable only during diagnosis: the original error may include request or tool content |
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | `true` for the plugin's agy processes | Prevent concurrent generation processes from updating the same binary; a value you set is preserved |
 
 ## Troubleshooting
@@ -196,10 +202,10 @@ extract the text another way.
 - **A tool result returns HTTP 409**: The native turn received its tool result
   while another request was still reading it, usually a client retry before the
   previous request ended. Send the result again after that request ends.
-- **HTTP 400 `context_length_exceeded`**: The prompt exceeds
-  `AGY_BRIDGE_MAX_PROMPT_BYTES`. Compact the history or start a new
-  conversation. With a budget above agy's own limit, agy cuts the request and
-  the turn fails.
+- **HTTP 400 `context_length_exceeded`**: The configured
+  `AGY_BRIDGE_MAX_PROMPT_BYTES` is too small to fit a batch and its markers.
+  Restore the default. If the model's own context window is full after
+  batching, compact the history or start a new conversation.
 - **HTTP 502 “transcript did not match”**: agy recorded a different request
   from the one submitted. The `transcript` field of the `turn_end` line gives
   where they part and the code point on each side, without either text.

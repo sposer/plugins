@@ -48,22 +48,50 @@ test("control characters in the client history reach the native editor as visibl
   assert.doesNotMatch(prompts[0], /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/)
 })
 
-test("a native prompt over the byte budget is refused for the client to compact, not cut", async t => {
-  const prompts = []
+test("an oversized history preloads bounded text-only batches into the conversation that answers the client", async t => {
+  const conversations = []
   const kit = await createBridgeKit({ env: { AGY_BRIDGE_MAX_PROMPT_BYTES: "4096" },
-    runTui: async (_file, { prompt }) => { prompts.push(prompt); return { text: "lemon" } } })
+    runTui: (_file, args) => ({ ...answerKept(kit, conversations, args),
+      text: args.mcp ? "lemon" : "preload reply", inputTokens: 7, outputTokens: 2 }) })
   t.after(() => kit.dispose())
-  const refused = await kit.request({ ...request, messages: [
+  const reply = await kit.request({ ...baseBody(), stream: false, messages: [
     { role: "user", content: `The test word is lemon. ${"filler ".repeat(1000)}` }, ...request.messages.slice(1),
   ] })
-  assert.equal(refused.status, 400)
-  const { error } = await refused.json()
-  // Both are what clients match to compact their history and retry.
-  assert.equal(error.code, "context_length_exceeded")
-  assert.match(error.message, /prompt is too long/)
-  assert.deepEqual(prompts, [])
-  assert.equal((await kit.request({ ...request, stream: false })).status, 200)
-  assert.equal(prompts.length, 1)
+  assert.equal(reply.status, 200)
+  const runs = kit.tuiRuns
+  assert.ok(runs.length > 1)
+  assert.ok(runs.every(run => Buffer.byteLength(run.prompt) <= 4096))
+  assert.ok(runs.slice(0, -1).every(run => !run.mcp))
+  assert.ok(runs.at(-1).mcp)
+  assert.equal(runs[0].resume, undefined)
+  assert.ok(runs.slice(1).every(run => run.resume.id === conversations[0].id))
+  const message = await reply.json()
+  assert.deepEqual(message.content, [{ type: "text", text: "lemon" }])
+  assert.equal(message.usage.input_tokens, runs.length * 7)
+  assert.equal(message.usage.output_tokens, runs.length * 2)
+})
+
+test("retrying a failure in a recorded history batch sends only the remaining batches", async t => {
+  const conversations = []
+  let attempts = 0
+  const kit = await createBridgeKit({ env: { AGY_BRIDGE_MAX_PROMPT_BYTES: "4096" },
+    runTui: (_file, args) => {
+      const result = answerKept(kit, conversations, args)
+      if (++attempts === 2) throw Object.assign(new Error("native failure"), { statusCode: 500, conversation: result.conversation })
+      return result
+    } })
+  t.after(() => kit.dispose())
+  const body = { ...baseBody(), stream: false, messages: [
+    { role: "user", content: `Earlier history. ${"filler ".repeat(1900)}` }, ...request.messages.slice(1),
+  ] }
+  assert.equal((await kit.request(body)).status, 500)
+  assert.equal(kit.tuiRuns.length, 2)
+  assert.ok(fs.existsSync(conversations[0].directory))
+  assert.equal((await kit.request(body)).status, 200)
+  assert.equal(kit.tuiRuns[2].resume.id, conversations[0].id)
+  assert.equal(kit.tuiRuns[2].resume.inputs, 2)
+  assert.ok(kit.tuiRuns.slice(2).every(run => !kit.tuiRuns.slice(0, 2).some(loaded => loaded.prompt === run.prompt)))
+  assert.ok(kit.tuiRuns.at(-1).mcp)
 })
 
 // Answers as runTui does when the bridge keeps conversations: in a new one,
@@ -137,22 +165,55 @@ test("a kept conversation that fails before taking the prompt is replayed once, 
   assert.equal(kit.tuiRuns[3].resume, conversations[1])
 })
 
+test("a retry resumes the submitted native conversation rather than replaying the failed request", async t => {
+  const conversations = []
+  let first = true
+  const kit = await createBridgeKit({ runTui: async (_file, options) => {
+    const reply = answerKept(kit, conversations, options)
+    options.observer.phase("submitted")
+    if (first) {
+      first = false
+      throw Object.assign(new Error("native failure"), { statusCode: 502, conversation: reply.conversation })
+    }
+    return reply
+  } })
+  t.after(() => kit.dispose())
+  const body = { ...request, stream: false }
+  assert.equal((await kit.request(body)).status, 502)
+  assert.ok(fs.existsSync(conversations[0].directory))
+  assert.equal((await kit.request(body)).status, 200)
+  assert.equal(kit.tuiRuns.length, 2)
+  assert.equal(kit.tuiRuns[1].resume.id, conversations[0].id)
+  assert.doesNotMatch(kit.tuiRuns[1].prompt, /What is the test word\?|<conversation_history>/)
+})
+
 test("kept conversations past AGY_BRIDGE_MAX_CONVERSATIONS go least recently used first, and 0 keeps none", async t => {
   const conversations = []
+  let failed = false
   const kit = await createBridgeKit({ env: { AGY_BRIDGE_MAX_CONVERSATIONS: "2" },
-    runTui: (_file, args) => answerKept(kit, conversations, args) })
+    runTui: async (_file, args) => {
+      const result = answerKept(kit, conversations, args)
+      if (!failed && args.prompt.includes("The test word is lime.")) {
+        failed = true
+        args.observer.phase("submitted")
+        throw Object.assign(new Error("native failure"), { statusCode: 502, conversation: result.conversation })
+      }
+      return result
+    } })
   t.after(() => kit.dispose())
   const opening = word => ({ ...request, stream: false, messages: [{ role: "user", content: `The test word is ${word}.` }] })
   const turn = async body => ({ body, reply: await (await kit.request(body)).json() })
   const lemon = await turn(opening("lemon"))
-  const lime = await turn(opening("lime"))
-  // Resuming lemon's conversation makes it the most recently used, so a third one removes lime's.
+  const lime = opening("lime")
+  assert.equal((await kit.request(lime)).status, 502)
+  assert.ok(fs.existsSync(conversations[1].directory))
+  // Successes and failures have one budget. Using lemon again evicts lime first.
   const lemonNext = await turn(after(lemon.body, lemon.reply, "Again?"))
   await turn(opening("melon"))
   assert.ok(await removed(conversations[1].directory))
   assert.ok(fs.existsSync(conversations[0].directory))
   await turn(after(lemonNext.body, lemonNext.reply, "Once more?"))
-  await turn(after(lime.body, lime.reply, "Again?"))
+  assert.equal((await kit.request(lime)).status, 200)
   assert.deepEqual(kit.tuiRuns.map(run => run.resume?.directory), [undefined, undefined,
     conversations[0].directory, undefined, conversations[0].directory, undefined])
 
@@ -301,8 +362,20 @@ test("a turn whose client holds its tool call gives up its slot only under press
   assert.match(kit.tuiRuns[2].prompt, /lemon found/)
 })
 
-test("a tool result that does not come back in time ends the turn, and the late result replays", async t => {
-  const kit = await createBridgeKit({ env: { AGY_BRIDGE_TOOL_TIMEOUT_MS: "20" }, runTui: (...args) => callOnce(kit)(...args) })
+test("a late tool result continues the retained conversation without repeating the dead MCP call", async t => {
+  const conversations = []
+  const kit = await createBridgeKit({ env: { AGY_BRIDGE_TOOL_TIMEOUT_MS: "20" }, runTui: async (_file, args) => {
+    const result = answerKept(kit, conversations, args)
+    args.observer.phase("ready")
+    args.observer.phase("submitted")
+    if (!args.resume) {
+      const aborted = once(args.signal, "abort")
+      void kit.control({ token: args.mcp.token, kind: "call", name: args.mcp.tools[0].name, arguments: {} })
+      await aborted
+      throw Object.assign(new Error("turn cancelled"), { statusCode: 499, conversation: result.conversation })
+    }
+    return result
+  } })
   t.after(() => kit.dispose())
   const initial = baseBody()
   const { content } = await readSse(await kit.request(initial))
@@ -310,10 +383,15 @@ test("a tool result that does not come back in time ends the turn, and the late 
   if (!signal.aborted) await once(signal, "abort", { signal: AbortSignal.timeout(1000) })
   await tick()
   assert.equal((await kit.control({ token: mcp.token, kind: "list" })).error.code, -32603)
-  const late = await kit.request(withResult(initial, content, "lemon found"))
+  const body = withResult(initial, content, "lemon found")
+  body.messages.at(-2).content.at(-1).input = { clientDefault: true }
+  const late = await kit.request(body)
   assert.equal(late.status, 200)
+  assert.equal((await late.json()).stop_reason, "end_turn")
   assert.equal(kit.tuiRuns.length, 2)
+  assert.equal(kit.tuiRuns[1].resume.id, conversations[0].id)
   assert.match(kit.tuiRuns[1].prompt, /lemon found/)
+  assert.doesNotMatch(kit.tuiRuns[1].prompt, /<conversation_history>/)
 })
 
 test("a planner step's thinking and usage go out once even if it requests two tools", async t => {

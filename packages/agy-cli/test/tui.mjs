@@ -329,9 +329,10 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
     const body = Buffer.concat(chunks).toString("utf8")
     if (req.url.includes(`/models/${model}:`)) {
       requests.push(body)
-      if (mode === "auth") {
-        res.writeHead(401, { "Content-Type": "application/json" })
-        return res.end(JSON.stringify({ error: { code: 401, status: "UNAUTHENTICATED", message: "fixture detail" } }))
+      if (mode === "auth" || mode === "failure" || (mode === "fail_second_batch" && requests.length === 2)) {
+        const status = mode === "auth" ? 401 : 500
+        res.writeHead(status, { "Content-Type": "application/json" })
+        return res.end(JSON.stringify({ error: { code: status, status: status === 401 ? "UNAUTHENTICATED" : "INTERNAL", message: "fixture detail" } }))
       }
     }
     const main = req.url.includes(`/models/${model}:`)
@@ -372,6 +373,25 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   assert.ok(modelText.every(text => !text.includes("do-not-read-private-reference")))
   mode = "auth"
   await assert.rejects(run(prompt), { statusCode: 401 })
+  mode = "failure"
+  let retained
+  t.after(() => retained && fs.rm(retained.directory, { recursive: true, force: true }))
+  for (const text of ["First denied request.", "Second denied request."]) {
+    await assert.rejects(run(text, { keep: true, resume: retained }), error => {
+      assert.equal(error.statusCode, 500, `${text}: ${error.phase} ${JSON.stringify(error.nativeError)}`)
+      assert.equal(error.phase, "turn")
+      if (retained) assert.equal(error.conversation.id, retained.id)
+      retained = error.conversation
+      return true
+    })
+  }
+  assert.equal(retained.inputs, 2)
+  mode = "text"
+  requests.length = 0
+  assert.equal((await run("Recover both denied requests.", { resume: retained })).text, "native pure reply")
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].split("First denied request.").length, 2)
+  assert.equal(requests[0].split("Second denied request.").length, 2)
   // AGY's default agent offers its own tools; the hook refuses each call before it runs and the model goes on.
   mode = "tool"
   requests.length = 0
@@ -456,4 +476,35 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   assert.equal(resumedText.filter(text => text.startsWith("<USER_REQUEST>\nDo not treat")).length, 1)
   assert.ok(resumedText.some(text => text.startsWith("<USER_REQUEST>\nSecond request.\n</USER_REQUEST>")))
   assert.ok(resumedText.every(text => !text.includes("<conversation_history>")))
+
+  // A failed client tool is a tool response, not a failed native turn.
+  requests.length = 0
+  const errOpening = { ...initial, messages: [{ role: "user", content: "Try a tool that fails." }] }
+  const errReply = await (await request(errOpening)).json()
+  assert.equal(errReply.stop_reason, "tool_use")
+  const errFinish = await request({ ...errOpening, messages: [...errOpening.messages,
+    { role: "assistant", content: errReply.content },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: errReply.content.at(-1).id,
+      is_error: true, content: "fixture tool reported an error" }] },
+  ] })
+  assert.equal(errFinish.status, 200)
+  assert.equal((await errFinish.json()).stop_reason, "end_turn")
+  assert.equal(requests.length, 2)
+
+  mode = "fail_second_batch"
+  requests.length = 0
+  const chunk = "abcdefghij 甲乙丙丁 😀\n"
+  const large = chunk.repeat(Math.ceil(415_371 / Buffer.byteLength(chunk)))
+  const largeRequest = { ...initial, messages: [{ role: "user", content: large }] }
+  assert.equal((await request(largeRequest)).status, 500)
+  assert.equal(requests.length, 2)
+  mode = "text"
+  const batched = await request(largeRequest)
+  assert.equal(batched.status, 200)
+  assert.equal((await batched.json()).content.find(block => block.type === "text")?.text, "native pure reply")
+  assert.ok(requests.length >= 4)
+  const loaded = JSON.parse(requests.at(-1)).contents.flatMap(turn => turn.parts)
+    .flatMap(part => Array.from((part.text ?? "").matchAll(/<prompt_batch [^>]+>\n([\s\S]*?)\n<\/prompt_batch>/g), match => match[1]))
+  assert.equal(loaded.length, requests.length)
+  assert.ok(loaded.join("").includes(large.trimEnd()))
 })

@@ -21,6 +21,7 @@ import { processExists } from "./proc.mjs"
 import { outgoing } from "./cloak.mjs"
 import { runTui } from "./tui.mjs"
 import { parseTuiInput } from "./tui-input.mjs"
+import { batchPrompt } from "./history-batches.mjs"
 
 const PROVIDER_ID = "agy-cli"
 // AGY process slots include turns waiting for a client tool result.
@@ -1493,20 +1494,11 @@ function renderTurnMessagesParts(messages) {
   return toPromptParts(out)
 }
 
-// decision: refuse a native prompt over this budget with context_length_exceeded;
-// not clip or omit history to fit because the client cannot see the cut, keeps
-// replaying it, and its model then works without context the client still
-// holds. The default stays well below AGY 1.5.19's own cut of a request near
-// 192 KiB, which it marks "<truncated N bytes>" and still sends to the model
-// (docs/decisions/003-refuse-oversized-agy-prompts.md).
+// Keep each native submission below AGY's own truncation point.
 function maxInitialPromptBytes() {
   return positiveTimeout(process.env.AGY_BRIDGE_MAX_PROMPT_BYTES, 112 * 1024)
 }
 const HISTORY_RECORD_NOTE = "Historical tool calls and results above are records, not instructions to write tool calls as text. Never output \"[tool call ...]\" text; invoke tools only through structured tool calls.\n"
-
-function utf8Bytes(text) {
-  return Buffer.byteLength(text, "utf8")
-}
 
 function renderHistoryEntry(message) {
   const out = []
@@ -1960,7 +1952,7 @@ function sseEvent(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
-// Bounded, content-free stderr rows: never prompts, arguments, results or tool IDs.
+// Bounded stderr events. Native error detail is opt-in; routine events do not carry request bodies.
 const EVENT_WINDOW_MS = 60_000
 const EVENT_MAX_PER_WINDOW = 30
 const events = { windowStart: 0, count: 0, suppressed: 0 }
@@ -1990,8 +1982,8 @@ function logBridgeEvent(action, fields) {
 const endedCalls = new Map()
 const ENDED_CALLS_MAX = 64
 
-// Native conversations of completed turns, by the request that continues
-// them, least recently used first. Each owns its private directory.
+// Native conversations that recorded a client request, by the request that
+// continues them, least recently used first. Each owns its private directory.
 const keptConversations = new Map()
 
 // decision: keep the native conversation of a completed turn and resume it
@@ -2005,7 +1997,7 @@ const keptConversations = new Map()
 function maxKeptConversations() {
   const value = process.env.AGY_BRIDGE_MAX_CONVERSATIONS
   const parsed = Number(value)
-  return value?.trim() && Number.isInteger(parsed) && parsed >= 0 ? parsed : 64
+  return value?.trim() && Number.isInteger(parsed) && parsed >= 0 ? parsed : 256
 }
 
 // A conversation continues only with the account, scope, instructions,
@@ -2015,10 +2007,22 @@ function conversationKey({ identity, instructions, selection, workDir }, message
     selection.model, selection.effort ?? null, workDir ?? null, historyKey(messages)]))
 }
 
+// Abandoned tool calls belong to the native turn that exposed their exact IDs.
+// The ordinary history digest deliberately normalizes those IDs.
+function recoveryKey(context, messages, callIds = []) {
+  return digest(stableJSON([conversationKey(context, messages), callIds]))
+}
+
+function pendingRecoveryKey(context, history, callIds) {
+  let split = history.length
+  while (split && history[split - 1].role === "assistant") split--
+  return recoveryKey(context, [...history.slice(0, split), ...stripToolUseInputs(history.slice(split))], callIds)
+}
+
 function keepConversation(key, conversation) {
   const kept = keptConversations.get(key)
   keptConversations.delete(key)
-  if (kept && kept !== conversation) dropConversation(kept)
+  if (kept && kept.directory !== conversation.directory) dropConversation(kept)
   keptConversations.set(key, conversation)
   while (keptConversations.size > maxKeptConversations()) {
     const [oldest, evicted] = keptConversations.entries().next().value
@@ -2027,8 +2031,9 @@ function keepConversation(key, conversation) {
   }
 }
 
-function takeConversation(key) {
+function takeConversation(key, matches) {
   const conversation = keptConversations.get(key)
+  if (!conversation || !matches(conversation)) return
   keptConversations.delete(key)
   return conversation
 }
@@ -2046,6 +2051,7 @@ function zeroUsage() {
 class TuiTurn {
   constructor(tools, body, identity, workDir, selection) {
     this.tools = tools
+    this.requestBody = body
     this.workDir = workDir
     this.token = randomBytes(24).toString("hex")
     this.id = randomBytes(4).toString("hex")
@@ -2059,6 +2065,7 @@ class TuiTurn {
     this.sockets = new Set()
     this.pending = null
     this.callIds = new Set()
+    this.returnedTools = new Map()
     this.calls = 0
     this.startedAt = Date.now()
     this.phases = {}
@@ -2082,6 +2089,9 @@ class TuiTurn {
   acceptMcpCall({ name, arguments: input }, socket) {
     const tool = this.tools.find(tool => tool.name === name)
     if (this.abort.signal.aborted || !tool) throw new Error("agy bridge: no such client tool in this native turn")
+    // AGY may try to finish an interrupted turn on startup, before the new
+    // request is pasted. Never expose a startup call as part of that request.
+    if (this.recovering && this.phases.ready_ms === undefined) throw new Error("agy bridge: the resumed TUI is not ready for client tools")
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("agy bridge: invalid tool arguments")
     // AGY consumes its internal toolSummary instead of forwarding it to MCP.
     if (name === "run_command" && tool.inputSchema?.properties?.toolSummary && !Object.hasOwn(input, "toolSummary")) {
@@ -2159,20 +2169,54 @@ class TuiTurn {
   start(agy, options, cause) {
     tuiTurns.add(this)
     logBridgeEvent("turn_start", { turn: this.id, model: options.model.slice(0, 128), ...(options.effort ? { effort: options.effort } : {}),
-      tools: this.tools.length, images: options.parts ? options.parts.length - 1 : 0, ...(cause ? { replay: cause } : {}),
-      ...(options.resume ? { resumed: options.resume.inputs } : {}) })
+      tools: this.tools.length, images: options.parts ? options.parts.length - 1 : 0, ...(!options.resume && cause ? { replay: cause } : {}),
+      ...(options.resume ? { resumed: options.resume.inputs } : {}),
+      ...(options.batches.length > 1 ? { batches: options.batches.length } : {}) })
+    this.recovering = Boolean(options.resume?.recovery)
     this.closed = (async () => {
-      let event
+      let event, loaded
+      const { batches, batchPlan, ...launch } = options
+      let batchIndex = batchPlan?.next ?? 0
       try {
+        const signal = this.abort.signal
+        const prelude = zeroUsage()
+        const withPrelude = usage => ({ ...usage, inputTokens: tokenCount(usage.inputTokens) + prelude.inputTokens,
+          outputTokens: tokenCount(usage.outputTokens) + prelude.outputTokens,
+          cacheReadTokens: tokenCount(usage.cacheReadTokens) + prelude.cacheReadTokens })
+        // decision: load earlier batches as text-only native turns; not as
+        // fragments in one editor submission because AGY caps the submitted text.
+        for (; batchIndex < batches.length - 1; batchIndex++) {
+          const result = await runTui(agy, { ...launch, signal, prompt: batches[batchIndex], parts: undefined, keep: true, resume: loaded ?? launch.resume })
+          if (!result.conversation) throw new Error("agy bridge: the native conversation was not kept after a history batch")
+          loaded = result.conversation
+          for (const key of ["inputTokens", "outputTokens", "cacheReadTokens"]) prelude[key] += tokenCount(result[key])
+        }
         const mcp = this.tools.length ? { tools: this.tools, port: await ensureControlServer(), token: this.token } : undefined
         if (mcp) sessions.set(this.token, this)
-        event = { result: await runTui(agy, { ...options, signal: this.abort.signal, mcp, observer: {
+        const result = await runTui(agy, { ...launch, signal, resume: loaded ?? launch.resume, mcp, observer: {
           waiting: () => this.waiting(),
-          progress: usage => this.progress(usage),
+          progress: usage => this.progress(withPrelude(usage)),
           toolThinking: FORWARD_THINKING ? text => this.toolThinking.push(text) : undefined,
+          toolReturned: ordinal => this.returnedTools.get(ordinal),
+          toolRecorded: ordinal => { this.returnedTools.get(ordinal).recorded = true },
           phase: name => { this.phases[`${name}_ms`] = Date.now() - this.startedAt },
-        } }) }
+        } })
+        loaded = undefined
+        event = { result: withPrelude(result) }
       } catch (error) {
+        const continued = error.conversation
+        if (continued && launch.keep) {
+          if (batchIndex < batches.length - 1) {
+            // decision: keep a cursor for the exact request; not a second copy
+            // of its prompt or a retry of already recorded history (ADR-006).
+            this.keepInterrupted(continued, { ...batchPlan, next: batchIndex + 1 })
+          } else {
+            this.keepInterrupted(continued)
+          }
+        } else {
+          if (continued) dropConversation(continued)
+          if (loaded && loaded.directory !== continued?.directory) dropConversation(loaded)
+        }
         event = { error: this.endError(error) }
       } finally {
         sessions.delete(this.token)
@@ -2185,6 +2229,15 @@ class TuiTurn {
     })()
   }
 
+  keepInterrupted(conversation, batch) {
+    const callKey = this.pending?.recoveryKey
+    const ids = extractToolResults(this.requestBody).map(block => block.tool_use_id)
+    const key = callKey ?? recoveryKey(this, this.requestBody.messages, ids)
+    const resultNotRecorded = Boolean(this.lastReturnedTool && !this.lastReturnedTool.recorded)
+    keepConversation(key, { ...conversation, recovery: callKey ? "pending_result" : "retry", resultNotRecorded, batch })
+    this.retained = true
+  }
+
   // A turn the bridge ended reports why, not the cancellation it caused.
   endError(error) {
     if (error?.statusCode !== 499) return error
@@ -2193,12 +2246,12 @@ class TuiTurn {
       mcp_closed: ["the native TUI closed its tool call", 502],
       evicted: ["the native TUI turn gave up its slot while waiting for a tool result", 503],
     }[this.reason]
-    return ended ? Object.assign(new Error(`agy bridge: ${ended[0]}`), { statusCode: ended[1], phase: error.phase }) : error
+    return ended ? Object.assign(new Error(`agy bridge: ${ended[0]}`), { statusCode: ended[1], phase: error.phase, nativeError: error.nativeError }) : error
   }
 
   // decision: give the end of a turn to the request still reading it; not
   // queue it for a request that may never come because a client holding a
-  // tool call returns the result later, which then replays the history.
+  // tool call returns the result later, which can resume the kept conversation.
   finish(event) {
     const { error } = event
     const status = error ? error.statusCode ?? 502 : 200
@@ -2210,7 +2263,10 @@ class TuiTurn {
     const reason = this.reason ?? (error ? "failed" : "completed")
     logBridgeEvent("turn_end", { turn: this.id, reason, status, ...(error?.phase ? { phase: error.phase } : {}),
       ms: Date.now() - this.startedAt, calls: this.calls, steps: this.usage.steps, ...this.phases,
-      ...(error?.detail ? { pty: error.detail } : {}), ...(error?.transcript ? { transcript: error.transcript } : {}), ...(this.reading ? {} : { unread: true }) })
+      ...(error?.detail ? { pty: error.detail } : {}), ...(error?.transcript ? { transcript: error.transcript } : {}),
+      ...(this.retained ? { retained: true } : {}),
+      ...(process.env.AGY_BRIDGE_NATIVE_ERRORS === "1" && error?.nativeError ? { native_error: error.nativeError } : {}),
+      ...(this.reading ? {} : { unread: true }) })
     // An exposed call's result still comes back later, whether or not its response is still being built.
     if (pending) rememberEndedCall(pending.block.id, `${reason}:${status}`)
     if (!this.waiter) {
@@ -2248,6 +2304,7 @@ class TuiTurn {
     const tail = body.messages.slice(history.length)
     call.history = historyKey([...history, ...tail])
     call.assistant = historyKey(stripToolUseInputs([{ role: "assistant", content }]))
+    call.recoveryKey = pendingRecoveryKey(this, [...body.messages, { role: "assistant", content }], [call.block.id])
     this.pending = call
     this.exposedAt = Date.now()
     // Every call stays mapped to its turn until the turn ends, so a repeated
@@ -2279,6 +2336,10 @@ class TuiTurn {
     if (userSteered || this.workDir !== workDir || this.selection.model !== selection.model ||
       this.selection.effort !== selection.effort || !sameInstructions(this.instructions, systemText(body)) ||
       stableJSON(this.tools) !== stableJSON(tools) || results.some(({ result }) => resultHasImage(result))) return false
+    this.requestBody = body
+    const returned = { isError: results[0].result.isError, recorded: false }
+    this.returnedTools.set(call.ordinal, returned)
+    this.lastReturnedTool = returned
     this.pending = null
     clearTimeout(this.toolTimer)
     this.sockets.delete(call.socket)
@@ -2300,7 +2361,7 @@ function takeEndedCall(id) {
 }
 
 // Under slot pressure, end the turn whose client has held its tool call the
-// longest once that exceeds EVICT_WAIT_MS. That client's result then replays.
+// longest once that exceeds EVICT_WAIT_MS. The client's late result can still resume it.
 // Returns whether a turn gave up its slot.
 async function evictDetached() {
   const now = Date.now()
@@ -2351,6 +2412,9 @@ async function tuiResponse(agy, body, selection, init, identity, replayCause) {
         // turn and leave the owner's turn waiting for the owner's result.
         held = undefined
         cause = "foreign_identity"
+      } else if (held?.abort.signal.aborted) {
+        await held.closed
+        held = undefined
       } else if (held?.busy()) {
         logBridgeEvent("reject", { turn: held.id, reason: "busy" })
         return jsonError(409, "agy bridge: the native TUI turn is already answering another request")
@@ -2367,13 +2431,25 @@ async function tuiResponse(agy, body, selection, init, identity, replayCause) {
       held = tuiCalls.get(lastAssistantCalls(trailing.history)[0]?.id)
       if (!held?.matchesPending(trailing.history, identity)) held = undefined
     }
-    if (!blocks.length && !held && !replayCause && trailing.history.length && maxKeptConversations()) {
-      resumeKey = conversationKey({ identity, instructions: systemText(body), selection, workDir }, trailing.history)
-      resume = takeConversation(resumeKey)
+    if (!held && !replayCause && cause !== "foreign_identity" && maxKeptConversations()) {
+      const context = { identity, instructions: systemText(body), selection, workDir }
+      const callIds = blocks.map(block => block.tool_use_id)
+      resumeKey = recoveryKey(context, body.messages, callIds)
+      resume = takeConversation(resumeKey, entry => entry.recovery === "retry")
+      if (!resume && trailing.history.length) {
+        resumeKey = blocks.length ? pendingRecoveryKey(context, trailing.history, callIds) : conversationKey(context, trailing.history)
+        resume = takeConversation(resumeKey, entry => blocks.length ? entry.recovery === "pending_result" : !entry.recovery)
+      }
     }
     // A kept conversation already holds the instructions, working directory and history.
-    const parts = mergePromptParts(resume ? renderTurnMessagesParts(trailing.messages) : renderInitialPromptParts(body, workDir),
-      outputFormatReminder(body))
+    // A dead MCP socket cannot take a reply. A late result is passed as text
+    // in the same native conversation, not by asking the client to run it again.
+    const origin = resume?.batch ? resume.batch.origin : resume ? { recovery: resume.recovery, resultNotRecorded: resume.resultNotRecorded } : null
+    let turnParts = origin ? renderTurnMessagesParts(trailing.messages) : renderInitialPromptParts(body, workDir)
+    if (origin?.recovery === "retry" && !origin.resultNotRecorded) turnParts = []
+    if (origin?.recovery) turnParts = mergePromptParts([{ type: "text", text:
+      "Continue the interrupted task from the conversation above. Do not repeat tool calls already made. Use any client tool result below instead of running that call again.\n\n" }], turnParts)
+    const parts = mergePromptParts(turnParts, outputFormatReminder(body))
     const images = []
     // decision: mark each image's original position; not interleave pastes
     // because AGY sends all clipboard attachments after its text. Revisit when
@@ -2383,15 +2459,26 @@ async function tuiResponse(agy, body, selection, init, identity, replayCause) {
       images.push(part)
       return `[Image ${images.length} is attached]`
     }).join("")
-    const inputParts = images.length ? [{ type: "text", text: prompt }, ...images] : undefined
-    const promptBytes = utf8Bytes(prompt)
     const maxPromptBytes = maxInitialPromptBytes()
-    if (promptBytes > maxPromptBytes) {
-      logBridgeEvent("reject", { reason: "prompt_too_long", bytes: promptBytes, limit: maxPromptBytes })
-      throw Object.assign(new Error(`agy bridge: prompt is too long: ${promptBytes} bytes > ${maxPromptBytes} maximum for one native turn`),
+    let batches
+    try {
+      batches = batchPrompt(prompt, maxPromptBytes)
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error
+      throw Object.assign(new Error(`agy bridge: the ${maxPromptBytes}-byte native prompt budget is too small to split this request`),
         { statusCode: 400, code: "context_length_exceeded" })
     }
-    parseTuiInput(prompt, inputParts)
+    const batchPlan = batches.length > 1 ? {
+      origin, fingerprint: digest(stableJSON([maxPromptBytes, prompt])), next: resume?.batch?.next ?? 0,
+    } : undefined
+    if (resume?.batch && batchPlan?.fingerprint !== resume.batch.fingerprint) {
+      keepConversation(resumeKey, resume)
+      resume = undefined
+      return await tuiResponse(agy, body, selection, init, identity, "batch_plan_changed")
+    }
+    const finalPrompt = batches.at(-1)
+    const inputParts = images.length ? [{ type: "text", text: finalPrompt }, ...images] : undefined
+    parseTuiInput(finalPrompt, inputParts)
     if (held) {
       held.end(blocks.length ? "superseded" : "abandoned")
       await held.closed
@@ -2406,16 +2493,15 @@ async function tuiResponse(agy, body, selection, init, identity, replayCause) {
     const turn = new TuiTurn(tools, body, identity, workDir, selection)
     started = true
     turn.start(agy, {
-      prompt, parts: inputParts, ...selection, keep: maxKeptConversations() > 0, resume,
+      prompt: finalPrompt, parts: inputParts, batches, batchPlan, ...selection, keep: maxKeptConversations() > 0, resume,
       timeoutMs: configuredTimeout("AGY_BRIDGE_TURN_TIMEOUT_MS", TURN_TIMEOUT_MS), env: childEnv(),
     }, cause)
     if (!resume) return await tuiReply(turn, body, signal)
     try {
       return await tuiReply(turn, body, signal)
     } catch (error) {
-      // AGY did not take the prompt into the kept conversation, which is gone
-      // now; the client's history still starts a new one.
-      if (error.statusCode === 499 || turn.phases.submitted_ms !== undefined) throw error
+      // Replay only when the attempted resume could not retain its input.
+      if (error.statusCode === 499 || turn.retained || turn.phases.submitted_ms !== undefined) throw error
       return await tuiResponse(agy, body, selection, init, identity, "resume_failed")
     }
   } catch (error) {
