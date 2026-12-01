@@ -10,6 +10,17 @@ function tuiError(message, statusCode = 502) {
   return Object.assign(new Error(`agy bridge: ${message}`), { statusCode })
 }
 
+function isFailureRow(row) {
+  return Boolean(row.error || /^(?:ERROR|FAILED|INVALID|CANCEL(?:L?ED)|ABORTED)$/.test(row.status) || row.type === "ERROR")
+}
+
+function rowFailure(row) {
+  return Object.assign(tuiError("the native TUI turn failed"), { nativeError: {
+    source: "transcript", type: row.type, status: row.status,
+    ...(typeof row.error === "string" ? { message: row.error.slice(0, 8192) } : {}),
+  } })
+}
+
 export const transcriptFile = (brain, id) =>
   path.join(brain, id, ".system_generated", "logs", "transcript_full.jsonl")
 
@@ -61,7 +72,7 @@ export class Transcript {
   #decoder = new StringDecoder("utf8")
   // A partially written last row is not part of the turn yet.
   #carry = ""
-  #request
+  #requests
   #allowedToolCalls
   #observer
   #clientToolSteps
@@ -71,13 +82,18 @@ export class Transcript {
   #reply
   #earlier
   #passed
+  #matched
   #reading = Promise.resolve()
   #error
 
-  constructor(brain, prompt, allowedToolCalls, observer = {}, resume) {
+  constructor(brain, prompt, allowedToolCalls, observer = {}, resume, inputSteps) {
     this.#brain = brain
     this.#observer = observer
-    this.#request = expandTabs(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`)
+    const steps = Array.isArray(inputSteps) ? inputSteps : []
+    this.#requests = [
+      { source: "USER_EXPLICIT", expected: expandTabs(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`) },
+      ...steps.map(step => ({ source: "SYSTEM_SDK", expected: expandTabs(`<USER_REQUEST>\n${step}\n</USER_REQUEST>`) })),
+    ]
     this.#allowedToolCalls = allowedToolCalls
     if (resume) {
       this.id = resume.id
@@ -85,6 +101,12 @@ export class Transcript {
     }
     this.#earlier = resume?.inputs ?? 0
     this.#reset()
+    // On a hot turn in the same live session, resume from the last complete byte
+    // offset instead of rescanning earlier turns. A shorter rewrite resets to 0.
+    if (resume && Number.isSafeInteger(resume.offset) && resume.offset > 0) {
+      this.#offset = resume.offset
+      this.#passed = this.#earlier
+    }
   }
 
   #reset() {
@@ -95,13 +117,24 @@ export class Transcript {
     this.#refusing = 0
     this.#clientToolSteps = new Map()
     this.#passed = 0
+    this.#matched = 0
     this.submitted = false
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, steps: 0, toolCalls: 0 }
   }
 
-  // Requests in the conversation once this turn's is recorded.
+  // Requests in the conversation recorded so far.
   get inputs() {
-    return this.#passed + (this.submitted ? 1 : 0)
+    return this.#passed + this.#matched
+  }
+
+  // Byte offset after the last complete line read, or 0 if a partial line is buffered.
+  get offset() {
+    return this.#carry ? 0 : this.#offset
+  }
+
+  // True when a multi-step turn recorded at least one input but not all steps.
+  get partialSubmission() {
+    return this.#matched > 0 && !this.submitted
   }
 
   // Returns whether new rows were read. Concurrent callers wait in order so
@@ -166,15 +199,27 @@ export class Transcript {
         this.#passed++
         return
       }
-      if (this.submitted || row.source !== "USER_EXPLICIT" || row.status !== "DONE") {
+      if (this.submitted) {
         throw tuiError("the native TUI transcript did not match the submitted turn")
       }
-      const detail = departure(this.#request, expandTabs(typeof row.content === "string" ? row.content : ""))
+      const step = this.#requests[this.#matched]
+      if (row.source !== step.source || row.status !== "DONE") {
+        throw tuiError("the native TUI transcript did not match the submitted turn")
+      }
+      const detail = departure(step.expected, expandTabs(typeof row.content === "string" ? row.content : ""))
       if (detail) throw Object.assign(tuiError("the native TUI transcript did not match the submitted turn"), { transcript: detail })
-      this.submitted = true
+      this.#matched++
+      if (this.#matched === this.#requests.length) this.submitted = true
       return
     }
-    if (!this.submitted) return
+    if (!this.submitted) {
+      if (this.#matched === 0) return
+      if (isFailureRow(row)) throw rowFailure(row)
+      if (row.type === "PLANNER_RESPONSE") {
+        throw tuiError("the native TUI transcript did not match the submitted turn")
+      }
+      return
+    }
     // AGY fails a call of its own tools before it runs, by the session's hook
     // or its own argument check, and the model goes on in the same turn.
     if (this.#refusing && row.type === "GENERIC" && typeof row.error === "string" &&
@@ -194,12 +239,7 @@ export class Transcript {
         return
       }
     }
-    if (row.error || /^(?:ERROR|FAILED|INVALID|CANCEL(?:L?ED)|ABORTED)$/.test(row.status) || row.type === "ERROR") {
-      throw Object.assign(tuiError("the native TUI turn failed"), { nativeError: {
-        source: "transcript", type: row.type, status: row.status,
-        ...(typeof row.error === "string" ? { message: row.error.slice(0, 8192) } : {}),
-      } })
-    }
+    if (isFailureRow(row)) throw rowFailure(row)
     const planner = row.type === "PLANNER_RESPONSE" && row.source === "MODEL" && row.status === "DONE"
     // A call of AGY's own tools that was not refused before the next step may have run.
     if (planner && this.#refusing) throw tuiError("the native TUI requested an unapproved tool")

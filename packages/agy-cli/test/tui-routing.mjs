@@ -9,6 +9,7 @@ import "./tui-retention.mjs"
 import "./tui-tool-return.mjs"
 import "./tui-pending-handoff.mjs"
 import "./tui-recovery-tools.mjs"
+import "./tui-hot-lifecycle.mjs"
 
 test("TUI sends text history and returns the native result to JSON and SSE clients", async t => {
   const prompts = []

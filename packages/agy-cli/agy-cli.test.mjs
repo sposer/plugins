@@ -27,6 +27,7 @@ for (const [name, mocks] of [
   ["tool-schema.mjs", false],
   ["tui-routing.mjs", false],
   ["tui.mjs", false],
+  ["hot-pty.mjs", false],
 ]) {
   test(`test/${name}`, () => {
     // Bun's 5s default is too short for the process-spawning suites on a loaded machine.

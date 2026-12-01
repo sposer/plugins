@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { tokenFile } from "../account.mjs"
+import { stageInputSteps } from "../input-steps.mjs"
 import { launchCommand, reportedFailures, stripAnsi } from "../tui-pty.mjs"
 import { assertTranscriptExists, Transcript, transcriptFile } from "../tui-transcript.mjs"
 import { bridgeModelName, bridgeToolNames, TuiWorkspace } from "../tui-workspace.mjs"
@@ -56,7 +57,7 @@ for (const adc of [false, true]) {
     assert.equal(observed.tty, true)
     // Custom agent `main` is the default: no AGY built-in tools or hook overhead.
     assert.deepEqual(observed.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--agent", "main", "--effort", "medium"])
-    assert.match(observed.agent, /^---\nname: main\n[\s\S]*\ntools: \[\]\ninheritMcp: true\ninheritCustomizations: false\nexcludeDefaultComponents: true\n---\nAnswer in text\./)
+    assert.match(observed.agent, /^---\nname: main\n[\s\S]*\ntools: \[\]\ninheritMcp: true\ninheritCustomizations: false\nexcludeDefaultComponents: true\n---\n/)
     assert.equal(observed.rules, false)
     assert.equal(observed.skills, false)
     assert.equal(observed.hook, null)
@@ -250,7 +251,7 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
     const body = Buffer.concat(chunks).toString("utf8")
     if (req.url.includes(`/models/${model}:`)) {
       requests.push(body)
-      if (mode === "auth" || mode === "failure" || (mode === "fail_second_batch" && requests.length === 2)) {
+      if (mode === "auth" || mode === "failure") {
         const status = mode === "auth" ? 401 : 500
         res.writeHead(status, { "Content-Type": "application/json" })
         return res.end(JSON.stringify({ error: { code: status, status: status === 401 ? "UNAUTHENTICATED" : "INTERNAL", message: "fixture detail" } }))
@@ -332,6 +333,8 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
     }
   })
   const { AntigravityBridgePlugin } = await import("../index.mjs")
+  const { coolLeastRecentlyUsedHot } = await import("../kept-conversations.mjs")
+  t.after(async () => { while (await coolLeastRecentlyUsedHot()) { /* release fixture PTYs */ } })
   const auth = await (await AntigravityBridgePlugin()).auth.loader()
   const request = body => auth.fetch("agy://local/v1/messages", { method: "POST", body: JSON.stringify(body) })
   mode = "bridge"
@@ -412,22 +415,49 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   assert.equal((await errFinish.json()).stop_reason, "end_turn")
   assert.equal(requests.length, 2)
 
-  mode = "fail_second_batch"
+  mode = "text"
   requests.length = 0
   const chunk = "abcdefghij 甲乙丙丁 😀\n"
-  const large = chunk.repeat(Math.ceil(415_371 / Buffer.byteLength(chunk)))
+  const largeLines = Math.ceil(415_371 / Buffer.byteLength(chunk))
+  const large = chunk.repeat(largeLines)
   const largeRequest = { ...initial, messages: [{ role: "user", content: large }] }
-  assert.equal((await request(largeRequest)).status, 500)
+  const largeResponse = await request(largeRequest)
+  assert.equal(largeResponse.status, 200)
+  const largeReply = await largeResponse.json()
+  assert.equal(largeReply.content.find(block => block.type === "text")?.text, "native pure reply")
+  assert.equal(requests.length, 1)
+  assert.ok(!requests[0].includes("<prompt_batch"))
+  const extractUserRequests = raw => JSON.parse(raw).contents
+    .filter(turn => turn.role === "user")
+    .flatMap(turn => turn.parts)
+    .flatMap(part => Array.from((part.text ?? "").matchAll(/<USER_REQUEST>\n([\s\S]*?)\n<\/USER_REQUEST>/g), match => match[1]))
+  const largeUserRequests = extractUserRequests(requests[0])
+  assert.ok(largeUserRequests.length >= 4)
+  assert.ok(!largeUserRequests[0].includes("abcdefghij"))
+  assert.equal(largeUserRequests.slice(1).join("").split(large.trimEnd()).length, 2)
+
+  // Changing tools forces a cold disk resume (--conversation); the payload stays once.
+  const largeFollowup = await request({
+    ...largeRequest,
+    tools: [],
+    messages: [
+      ...largeRequest.messages,
+      { role: "assistant", content: largeReply.content },
+      { role: "user", content: "After disk resume." },
+    ],
+  })
+  assert.equal(largeFollowup.status, 200)
+  assert.equal((await largeFollowup.json()).content.find(block => block.type === "text")?.text, "native pure reply")
   assert.equal(requests.length, 2)
-  mode = "text"
-  const batched = await request(largeRequest)
-  assert.equal(batched.status, 200)
-  assert.equal((await batched.json()).content.find(block => block.type === "text")?.text, "native pure reply")
-  assert.ok(requests.length >= 4)
-  const loaded = JSON.parse(requests.at(-1)).contents.flatMap(turn => turn.parts)
-    .flatMap(part => Array.from((part.text ?? "").matchAll(/<prompt_batch [^>]+>\n([\s\S]*?)\n<\/prompt_batch>/g), match => match[1]))
-  assert.equal(loaded.length, requests.length)
-  assert.ok(loaded.join("").includes(large.trimEnd()))
+  const resumedLargeRequests = extractUserRequests(requests[1])
+  assert.equal(resumedLargeRequests.length, largeUserRequests.length + 1)
+  assert.ok(!resumedLargeRequests[0].includes("abcdefghij"))
+  assert.equal(resumedLargeRequests.slice(1, -1).join("").split(large.trimEnd()).length, 2)
+  assert.equal(resumedLargeRequests.at(-1), "After disk resume.")
+  const allResumedText = JSON.parse(requests[1]).contents.flatMap(turn => turn.parts.map(part => part.text ?? "")).join("")
+  assert.equal(allResumedText.split(chunk.trimEnd()).length - 1, largeLines)
+  assert.ok(!requests[1].includes("<prompt_batch"))
+  assert.ok(!requests[1].includes("<conversation_history>"))
 })
 
 test("Transcript reads incremental UTF-8 rows, tracks client tool steps, handles rewrites and skips earlier resumed inputs", async t => {
@@ -638,20 +668,102 @@ test("TuiWorkspace validates MCP tools, isolates credentials and settings, and m
   await assert.rejects(fs.stat(tokenFile(localAdc.env.HOME)), { code: "ENOENT" })
   await assert.rejects(fs.stat(path.join(path.dirname(cli), "config", "mcp_config.json")), { code: "ENOENT" })
   await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "agents")), { code: "ENOENT" })
-  assert.match(await fs.readFile(path.join(localAdc.cwd, "AGENTS.md"), "utf8"), /Answer in text\./)
+  const defaultRules = await fs.readFile(path.join(localAdc.cwd, "AGENTS.md"), "utf8")
+  assert.equal(defaultRules, agentMd.split("\n---\n").at(-1))
   await fs.stat(path.join(localAdc.cwd, ".agents", "skills.json"))
   await fs.stat(path.join(localAdc.cwd, ".agents", "hooks.json"))
 
-  // Switching back to the custom agent clears default-agent files cleanly.
+  // Default-agent staging preserves its PreToolUse gate alongside magpie-input PreInvocation.
+  await stageInputSteps(localAdc.cwd, ["step-1\n", "step-2\n"])
+  const defaultHooks = JSON.parse(await fs.readFile(path.join(localAdc.cwd, ".agents", "hooks.json"), "utf8"))
+  assert.ok(defaultHooks["magpie-tool-gate"]?.PreToolUse)
+  assert.ok(defaultHooks["magpie-input"]?.PreInvocation?.[0]?.command)
+  assert.deepEqual(
+    JSON.parse(await fs.readFile(path.join(localAdc.cwd, ".agents", "input-steps.json"), "utf8")),
+    { injectSteps: [{ userMessage: "step-1\n" }, { userMessage: "step-2\n" }] },
+  )
+
+  // Custom-agent multi-step launch enables inheritCustomizations and stages only magpie-input.
+  await resumed.prepare({ HOME: selected }, undefined, [], "main", true)
+  assert.match(await fs.readFile(path.join(localAdc.cwd, ".agents", "agents", "main", "agent.md"), "utf8"), /inheritCustomizations: true/)
+  await stageInputSteps(localAdc.cwd, ["step-a\n"])
+  const customHooks = JSON.parse(await fs.readFile(path.join(localAdc.cwd, ".agents", "hooks.json"), "utf8"))
+  assert.equal(customHooks["magpie-tool-gate"], undefined)
+  assert.ok(customHooks["magpie-input"]?.PreInvocation?.[0]?.command)
+
+  // Switching back to an ordinary custom-agent turn clears default-agent and staged input-step files cleanly.
   await resumed.prepare({ HOME: selected }, undefined, [], "main")
   await assert.rejects(fs.stat(path.join(localAdc.cwd, "AGENTS.md")), { code: "ENOENT" })
   await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "skills.json")), { code: "ENOENT" })
   await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "hooks.json")), { code: "ENOENT" })
+  await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "input-steps.json")), { code: "ENOENT" })
   await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "tool-gate.cmd")), { code: "ENOENT" })
-  assert.match(await fs.readFile(path.join(localAdc.cwd, ".agents", "agents", "main", "agent.md"), "utf8"), /Answer in text\./)
+  // AGY freezes first-turn instructions: adding or removing tools must not change them.
+  assert.equal(await fs.readFile(path.join(localAdc.cwd, ".agents", "agents", "main", "agent.md"), "utf8"), agentMd)
+  const noTools = JSON.parse(await fs.readFile(path.join(cli, "settings.json"), "utf8"))
+  assert.deepEqual(noTools.permissions.allow, [])
+  assert.ok(noTools.permissions.deny.includes("mcp(*)"))
 
   await resumed.cleanup(false)
   await assert.rejects(fs.stat(workspace.root), { code: "ENOENT" })
+})
+
+test("Transcript confirms ordered inputSteps with SYSTEM_SDK source and flags partial submissions", async t => {
+  const brain = await fs.mkdtemp(path.join(os.tmpdir(), "agy-transcript-steps-"))
+  t.after(() => fs.rm(brain, { recursive: true, force: true }))
+  const id = "00000000-0000-0000-0000-000000000001"
+  const file = transcriptFile(brain, id)
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  const row = (type, status, fields) => JSON.stringify({ type, status, ...fields })
+  const allowed = new Set([bridgeModelName("echo")])
+  const steps = ["part one\n", "part two\n"]
+
+  await fs.writeFile(file, row("USER_INPUT", "DONE", {
+    source: "USER_EXPLICIT", content: "<USER_REQUEST>\ncarrier\n</USER_REQUEST>",
+  }) + "\n")
+  const transcript = new Transcript(brain, "carrier", allowed, {}, undefined, steps)
+  assert.equal(await transcript.read(), true)
+  assert.equal(transcript.submitted, false)
+  assert.equal(transcript.partialSubmission, true)
+  assert.equal(transcript.inputs, 1)
+
+  await fs.appendFile(file, row("USER_INPUT", "DONE", {
+    source: "SYSTEM_SDK", content: "<USER_REQUEST>\npart one\n\n</USER_REQUEST>",
+  }) + "\n")
+  assert.equal(await transcript.read(), true)
+  assert.equal(transcript.submitted, false)
+  assert.equal(transcript.partialSubmission, true)
+  assert.equal(transcript.inputs, 2)
+
+  await fs.appendFile(file, [
+    row("USER_INPUT", "DONE", { source: "SYSTEM_SDK", content: "<USER_REQUEST>\npart two\n\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "DONE", { source: "MODEL", content: "complete", input_tokens: 8, output_tokens: 3, cache_read_tokens: 1 }),
+  ].join("\n") + "\n")
+  assert.equal(await transcript.read(), true)
+  assert.equal(transcript.submitted, true)
+  assert.equal(transcript.partialSubmission, false)
+  assert.equal(transcript.inputs, 3)
+  assert.equal(transcript.result()?.text, "complete")
+
+  // A planner row before all injected steps arrive fails with partialSubmission set.
+  await fs.writeFile(file, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\ncarrier\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "DONE", { source: "MODEL", content: "too early" }),
+  ].join("\n") + "\n")
+  const early = new Transcript(brain, "carrier", allowed, {}, undefined, steps)
+  await assert.rejects(early.read(), { statusCode: 502 })
+  assert.equal(early.submitted, false)
+  assert.equal(early.partialSubmission, true)
+
+  // An injected step recorded with the wrong source is rejected.
+  await fs.writeFile(file, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\ncarrier\n</USER_REQUEST>" }),
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\npart one\n\n</USER_REQUEST>" }),
+  ].join("\n") + "\n")
+  const wrongSource = new Transcript(brain, "carrier", allowed, {}, undefined, steps)
+  await assert.rejects(wrongSource.read(), { statusCode: 502 })
+  assert.equal(wrongSource.submitted, false)
+  assert.equal(wrongSource.partialSubmission, true)
 })
 
 test("Transcript serializes concurrent reads and retains fatal errors across callers", async t => {

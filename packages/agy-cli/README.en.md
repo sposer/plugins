@@ -56,7 +56,7 @@ Accounts added through a new sign-in or file import get their own agy homes
 under `~/.local/state/magpie-agy-bridge/accounts/` (or the equivalent under
 `$XDG_STATE_HOME`), leaving your original credentials alone. The plugin uses
 `agy models` to check that the account can list models. Model and quota queries
-use the selected account. For generation, the temporary terminal uses that
+use the selected account. For generation, the native terminal uses that
 account's token file or configured ADC credentials. Signing in does not make
 an account eligible for a particular model.
 
@@ -94,35 +94,50 @@ back off for 10 minutes at first, doubling up to six hours.
 
 ## Native TUI
 
-- **Turns and isolation**: Each new user turn starts a temporary agy terminal.
-  When the client continues after a reply it read from the previous turn, the
-  plugin resumes that turn's native conversation and sends only the new
-  messages. An edited or compacted history starts a new conversation and
-  replays the whole history. If a resumed
-  conversation fails before agy records the prompt, the plugin replays the
-  whole history once; a failure after that returns the error. Completed and
-  failed conversations whose request was recorded share a least-recently-used
-  cache of 256 entries by default. The cache does not survive a restart. A retry
-  first tries to resume the recorded request. A prompt over the per-submission
-  byte budget is split into successive turns in one native conversation, not
-  clipped. If a recorded batch fails, retrying the same request starts at the
-  next batch. Every batch calls the model; only the last exposes client tools
-  and returns its reply. This does not enlarge the model's context window.
-  agy trims the prompt's outer whitespace
-  and drops format, private-use and unassigned characters, among others,
-  before the model sees it. The terminal uses a
-  separate home and working directory, without loading your usual settings or
-  MCP configuration. Sessions run by default on a private custom agent (`main`,
-  `tools: []`) in the working directory, exposing only the client tools
-  declared by the request. Turning off the **Use custom agent** switch
-  (`custom_agent`) at the top of the provider panel falls back immediately to
-  agy's default agent, using `AGENTS.md`, bundled skill exclusions and a
-  PreToolUse hook to block agy's built-in tools. Kept conversations are not
-  resumed across an agent-mode switch. `/usage` quota queries continue to run
-  on the default agent. The plugin cleans up the process when the
-  turn ends, and the temporary directory of any conversation it does not keep.
-  Control characters in the history reach the editor as Unicode control
-  pictures such as `␛`, as plain text.
+- **Turns and isolation**: A cold start prefers a single submission. When the
+  client continues after a reply it read from the previous turn, the plugin
+  sends only the new messages: if that conversation's live agy terminal is
+  still alive and compatible (same executable, account credentials,
+  environment, agent mode, model, effort, working directory, tool catalog and
+  control port, with no multi-step injection needed), it reuses that live
+  terminal directly; if the process exited, was cooled under slot pressure or
+  is incompatible, the plugin closes any incompatible live process and resumes
+  the recorded native conversation from disk (`--conversation`). An edited or
+  compacted history starts a new conversation and replays the whole history.
+  If a resumed conversation fails before agy records the prompt (and before
+  any partial multi-step submission can occur), the plugin replays the whole
+  history once; a failure after that or a partial multi-step submission returns
+  the error without automatic replay. Completed and failed conversations whose
+  input was completely recorded share a process-local least-recently-used cache
+  of 256 entries by default. The cache does not survive a restart. A retry
+  first tries to resume the recorded request; an incomplete multi-step
+  submission is not retained. Rendered input within the fixed 144 KiB per-step
+  cap is sent directly as the user prompt. Above 144 KiB (below the roughly
+  192 KiB at which agy truncates a single `USER_INPUT`), the plugin neither
+  clips content nor runs preload model turns or acknowledgements: it pastes a
+  short carrier prompt containing no client data and stages the full rendered
+  text in order as multiple `userMessage` steps through agy's official
+  `PreInvocation` hook within the same generation, preserving bytes and the
+  `user` role and removing the staged payload on first read. Multi-step
+  injection does not enlarge the model's context window and always uses a fresh
+  launch (cold start or disk resume) so workspace hook and agent settings stay
+  clean. agy trims the prompt's outer whitespace and drops format, private-use
+  and unassigned characters, among others, before the model sees it. The
+  terminal uses a separate home and working directory, without loading your
+  usual settings or MCP configuration. Sessions run by default on a private
+  custom agent (`main`, `tools: []`) in the working directory, exposing only
+  the client tools declared by the request. Turning off the **Use custom
+  agent** switch (`custom_agent`) at the top of the provider panel falls back
+  immediately to agy's default agent, using `AGENTS.md`, bundled skill
+  exclusions and a PreToolUse hook to block agy's built-in tools. Kept
+  conversations are not resumed across an agent-mode switch. `/usage` quota
+  queries continue to run on the default agent. When conversation retention is
+  enabled, a completed turn's live terminal may stay idle within the shared
+  process limit and is cooled (process stopped, disk conversation kept) under
+  slot pressure; failed, unkept or incompatible turns stop their process, and
+  unkept conversations remove their temporary directory as well. Control
+  characters in the history reach the editor as Unicode control pictures such
+  as `␛`, as plain text.
 - **Tools**: A private MCP connection forwards agy's native tool calls to the
   client for execution. agy sends calls one at a time. Each matching
   `tool_result` continues the same native turn. If a tool returns an image,
@@ -166,11 +181,15 @@ extract the text another way.
 
 ## Concurrency and timeouts
 
-- The plugin runs up to 16 generation turns at once; set `AGY_BRIDGE_MAX_PROCS`
-  to change this. A turn waiting for a client tool result occupies a slot. When
-  every slot is taken, the turn whose client has held its tool call longest,
-  beyond 30 seconds, gives up its slot. A later result follows the tool
-  resumption rules above.
+- Active generation turns, idle live native processes and closing live
+  processes share up to 16 slots; set `AGY_BRIDGE_MAX_PROCS` to change this.
+  Reusing a compatible live terminal keeps its own slot; a turn waiting for a
+  client tool result occupies a slot. When all slots are taken and a new
+  process is needed, the plugin first cools the least recently used idle live
+  process back to a cold resumable disk conversation, next waits for any
+  closing live process, and then evicts the turn whose client has held its tool
+  call longest beyond 30 seconds. A later result follows the tool resumption
+  rules above.
 - The turn timeout bounds how long a native turn may go without a new
   transcript entry. Time spent waiting for a client tool result does not count;
   each tool result has its own wait limit. agy has at most 30 seconds each to
@@ -185,11 +204,10 @@ extract the text another way.
 | Name | Default | What it does |
 |---|---|---|
 | `AGY_PATH` | PATH lookup | Path to the agy executable |
-| `AGY_BRIDGE_MAX_PROCS` | 16 | Maximum number of concurrent generation turns |
+| `AGY_BRIDGE_MAX_PROCS` | 16 | Shared maximum of active generation turns and idle live native processes |
 | `AGY_BRIDGE_TURN_TIMEOUT_MS` | 300000 | Longest time in milliseconds a native turn may go without a new transcript entry, excluding waits for tool results |
 | `AGY_BRIDGE_TOOL_TIMEOUT_MS` | 1800000 | Longest time in milliseconds a native turn waits for one client tool result |
-| `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | UTF-8 byte budget per submission, including batch markers. Keep it below the roughly 192 KiB at which agy 1.5.19 cuts a request |
-| `AGY_BRIDGE_MAX_CONVERSATIONS` | 256 | Shared retention limit for completed and recorded failed conversations. Each starts at about 1.3 MB and grows with history; `0` disables reuse across requests, not batching within a request |
+| `AGY_BRIDGE_MAX_CONVERSATIONS` | 256 | Shared retention limit for completed and completely recorded failed conversations. Each starts at about 1.3 MB on disk and grows with history; `0` disables cross-request resumption and live terminal reuse |
 | `AGY_BRIDGE_THINKING` | on | Set to `0` to omit `thinking` blocks; to disable for one request, send `thinking: { "type": "disabled" }` |
 | `AGY_BRIDGE_EFFORT` | unset | Force a thinking level: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | Total time budget for a usage query in milliseconds, capped at 18000 |
@@ -212,10 +230,6 @@ extract the text another way.
 - **A tool result returns HTTP 409**: The native turn received its tool result
   while another request was still reading it, usually a client retry before the
   previous request ended. Send the result again after that request ends.
-- **HTTP 400 `context_length_exceeded`**: The configured
-  `AGY_BRIDGE_MAX_PROMPT_BYTES` is too small to fit a batch and its markers.
-  Restore the default. If the model's own context window is full after
-  batching, compact the history or start a new conversation.
 - **HTTP 502 “transcript did not match”**: agy recorded a different request
   from the one submitted. The `transcript` field of the `turn_end` line gives
   where they part and the code point on each side, without either text.

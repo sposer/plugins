@@ -1,6 +1,6 @@
-import { batchPrompt } from "./history-batches.mjs"
+import { nativeInput } from "./input-steps.mjs"
 import { parseTuiInput } from "./tui-input.mjs"
-import { maxInitialPromptBytes, mergePromptParts, outputFormatReminder, renderInitialPromptParts, renderTurnMessagesParts } from "./prompt-render.mjs"
+import { mergePromptParts, outputFormatReminder, renderInitialPromptParts, renderTurnMessagesParts } from "./prompt-render.mjs"
 
 // Only literal text may enter the editor; display control bytes from pasted
 // client history as control pictures rather than interpreting them as keys.
@@ -21,23 +21,14 @@ export function nativeSubmission(body, trailing, workDir, origin) {
   if (origin?.recovery) turnParts = mergePromptParts([{ type: "text", text:
     "Continue the interrupted task from the conversation above. Do not repeat tool calls already made. Use any client tool result below instead of running that call again.\n\n" }], turnParts)
   const parts = mergePromptParts(turnParts, outputFormatReminder(body))
-  const maxPromptBytes = maxInitialPromptBytes()
   const images = []
   const text = parts.map(part => {
     if (part.type !== "image") return literalText(part.text)
     images.push(part)
     return `[Image ${images.length} is attached]`
   }).join("")
-  let batches
-  try {
-    batches = batchPrompt(text, maxPromptBytes)
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error
-    throw Object.assign(new Error(`agy bridge: the ${maxPromptBytes}-byte native prompt budget is too small to split this request`),
-      { statusCode: 400, code: "context_length_exceeded" })
-  }
-  const prompt = batches.at(-1)
-  const input = images.length ? [{ type: "text", text: prompt }, ...images] : undefined
-  parseTuiInput(prompt, input)
-  return { batches, prompt, parts: input }
+  const submission = nativeInput(text)
+  const input = images.length ? [{ type: "text", text: submission.prompt }, ...images] : undefined
+  parseTuiInput(submission.prompt, input)
+  return { ...submission, parts: input }
 }

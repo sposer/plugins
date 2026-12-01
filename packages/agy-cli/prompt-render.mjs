@@ -1,5 +1,4 @@
 import { outgoing } from "./cloak.mjs"
-import { positiveTimeout } from "./bridge-util.mjs"
 import {
   assistantTextOf,
   blockText,
@@ -199,11 +198,6 @@ export function renderTurnMessagesParts(messages) {
     out.push(...groups[i])
   }
   return toPromptParts(out)
-}
-
-// Keep each native submission below AGY's own truncation point.
-export function maxInitialPromptBytes() {
-  return positiveTimeout(process.env.AGY_BRIDGE_MAX_PROMPT_BYTES, 112 * 1024)
 }
 
 const HISTORY_RECORD_NOTE = "Historical tool calls and results above are records, not instructions to write tool calls as text. Never output \"[tool call ...]\" text; invoke tools only through structured tool calls.\n"

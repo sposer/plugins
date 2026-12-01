@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import fsSync from "node:fs"
 import fs from "node:fs/promises"
 import { setTimeout as delay } from "node:timers/promises"
 
@@ -62,16 +63,22 @@ async function waitClosed(closed, ms) {
   finally { timer.abort() }
 }
 
-async function stopProcessGroup(child, closed, pidFile) {
+async function stopProcessGroup(child, closed, pidFile, knownPid) {
   async function signalGroup(signal) {
+    let pid = null
     try {
-      const pid = Number(await fs.readFile(pidFile, "utf8"))
-      if (Number.isSafeInteger(pid) && pid > 1) {
-        process.kill(-pid, signal)
-        return true
-      }
+      const parsed = Number(await fs.readFile(pidFile, "utf8"))
+      if (Number.isSafeInteger(parsed) && parsed > 1) pid = parsed
     } catch (err) {
-      if (err.code !== "ENOENT" && err.code !== "ESRCH") throw err
+      if (err.code !== "ENOENT") throw err
+    }
+    if (pid === null && Number.isSafeInteger(knownPid) && knownPid > 1) pid = knownPid
+    if (pid === null) return false
+    try {
+      process.kill(-pid, signal)
+      return true
+    } catch (err) {
+      if (err.code !== "ESRCH") throw err
     }
     return false
   }
@@ -82,20 +89,25 @@ async function stopProcessGroup(child, closed, pidFile) {
     child.kill("SIGKILL")
     await closed
   }
-  child.stdin.destroy()
+  child.stdin?.destroy()
 }
 
 export class TuiPty {
   #child
   #closed
+  #exited = false
+  #stopping = null
   #pidFile
-  #resume
+  #pid = null
+  #replayingHistory
   #oldErrors
   #answering = true
   #queryTail = ""
   #screen = ""
   #pasted = false
+  #active = true
   #onWake
+  #onIdleExit
   ready = false
   problem
   turnFailure
@@ -103,19 +115,28 @@ export class TuiPty {
 
   constructor({ agyPath, model, effort, agent, local, pidFile, resume, onWake }) {
     this.#pidFile = pidFile
-    this.#resume = Boolean(resume)
+    this.#replayingHistory = Boolean(resume)
     // A redraw can arrive after paste, even if its banner was not in the startup screen window.
     this.#oldErrors = new Map(resume?.ptyErrors)
     this.#onWake = onWake
     const child = launch(agyPath, model, effort, local, pidFile, resume?.id, agent)
     this.#child = child
-    this.#closed = new Promise(resolve => child.once("close", resolve))
+    let markClosed
+    this.#closed = new Promise(resolve => { markClosed = resolve })
+    const finish = () => {
+      if (this.#exited) return
+      this.#exited = true
+      markClosed()
+      if (!this.#active) this.#onIdleExit?.()
+    }
     child.once("error", () => {
       this.problem ||= tuiError("could not launch the native TUI or util-linux script", 503)
+      finish()
       this.#onWake?.()
     })
     child.once("close", () => {
       this.problem ||= tuiError("the native TUI exited before a complete turn")
+      finish()
       this.#onWake?.()
     })
     child.stdin.on("error", () => {
@@ -127,6 +148,35 @@ export class TuiPty {
 
   get stdin() {
     return this.#child.stdin
+  }
+
+  get pid() {
+    return this.#pid ?? this.#child.pid ?? null
+  }
+
+  get closed() {
+    return this.#closed
+  }
+
+  get alive() {
+    return Boolean(
+      !this.#exited && !this.#stopping && !this.problem && !this.turnFailure &&
+      this.#child.stdin?.writable && !this.#child.stdin?.destroyed,
+    )
+  }
+
+  async readPid() {
+    if (this.#pid !== null) return this.#pid
+    try {
+      const pid = Number(await fs.readFile(this.#pidFile, "utf8"))
+      if (Number.isSafeInteger(pid) && pid > 1) {
+        this.#pid = pid
+        return pid
+      }
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err
+    }
+    return this.#child.pid ?? null
   }
 
   screenText() {
@@ -147,7 +197,27 @@ export class TuiPty {
 
   markPasted() {
     this.#pasted = true
+    this.#replayingHistory = false
     this.#screen = ""
+  }
+
+  enterIdle(onIdleExit) {
+    this.#active = false
+    this.#pasted = false
+    this.#replayingHistory = false
+    this.#answering = false
+    this.#onWake = undefined
+    this.#onIdleExit = onIdleExit
+    if (this.#exited) onIdleExit?.()
+  }
+
+  beginTurn({ onWake }) {
+    this.#active = true
+    this.#pasted = false
+    this.#replayingHistory = false
+    this.#answering = false
+    this.#screen = ""
+    this.#onWake = onWake
   }
 
   #onData(chunk) {
@@ -176,7 +246,7 @@ export class TuiPty {
       // decision: compare AGY's error IDs on resume; not its error text
       // because a repaint and a fresh failure may have identical text.
       const known = id ? this.#oldErrors.has(id) : [...this.#oldErrors.values()].includes(message)
-      if (this.#resume && !this.#pasted) this.#oldErrors.set(id ?? message, message)
+      if (this.#replayingHistory && !this.#pasted) this.#oldErrors.set(id ?? message, message)
       else if (!known) {
         this.#oldErrors.set(id ?? message, message)
         this.turnFailure ??= error
@@ -185,7 +255,39 @@ export class TuiPty {
     }
   }
 
-  async stop() {
-    await stopProcessGroup(this.#child, this.#closed, this.#pidFile)
+  stop() {
+    if (this.#stopping) return this.#stopping
+    const wake = this.#onWake
+    this.#onWake = undefined
+    this.#onIdleExit = undefined
+    this.#stopping = this.#exited
+      ? (this.#child.stdin?.destroy(), this.#closed)
+      : stopProcessGroup(this.#child, this.#closed, this.#pidFile, this.#pid)
+    wake?.()
+    return this.#stopping
+  }
+
+  stopSync() {
+    const wake = this.#onWake
+    this.#onWake = undefined
+    this.#onIdleExit = undefined
+    if (this.#exited) {
+      this.#child.stdin?.destroy()
+      return
+    }
+    this.#stopping ??= this.#closed
+    let pid = this.#pid
+    if (pid === null) {
+      try {
+        const parsed = Number(fsSync.readFileSync(this.#pidFile, "utf8"))
+        if (Number.isSafeInteger(parsed) && parsed > 1) pid = parsed
+      } catch {}
+    }
+    if (Number.isSafeInteger(pid) && pid > 1) {
+      try { process.kill(-pid, "SIGKILL") } catch {}
+    }
+    try { this.#child.kill("SIGKILL") } catch {}
+    this.#child.stdin?.destroy()
+    wake?.()
   }
 }

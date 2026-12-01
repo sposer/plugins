@@ -52,7 +52,7 @@ A1–A16、U1–U6 逐项并入。两边都有、且 `acb8d84` 写法更新的�
 | A13 | `addUsage` 通过 `tokenCount` 把累加结果限制为非负整数 |
 | A14 | `reclaimStaleTurn` 同时清除该会话的无进展重复计数 |
 | A15 | 防止 503 进程池饿死：并发上限默认值由 8 改为 16（`AGY_BRIDGE_MAX_PROCS`，`magpie.maxConcurrency` 同为 16）。`evictLRU` 分两级淘汰，第二级淘汰客户端已断开超过 30 秒（`AGY_BRIDGE_DETACHED_EVICT_MS`）的挂起工具回合，之后补交的合法 `tool_result` 会在新进程上重放。`acquireProcLocked` 遇到同会话旧回合时先判断过期并回收。历史压缩后变短的新请求判为 fork，回收旧回合 |
-| A16 | 长历史重放预算：`renderInitialPromptParts` 默认限制在 112 KiB（`AGY_BRIDGE_MAX_PROMPT_BYTES`）内。先为必保段预留预算（system 说明、`</conversation_history>` 闭合标签及禁止输出工具调用声明的文字、完整的 `<current_turn>`），历史按头尾保留，超长的 `[tool result]` 保留首尾、省略中间，保证不被 agy 的 128 KiB 尾部截断切掉。agy 1.5.19 实测约在 192 KiB 处自行截断请求。当前实现不再裁剪，超出单次提交预算时在同一原生会话分批送入，见 [README.md](README.md) |
+| A16 | 长历史重放预算：`renderInitialPromptParts` 默认限制在 112 KiB（`AGY_BRIDGE_MAX_PROMPT_BYTES`）内。先为必保段预留预算（system 说明、`</conversation_history>` 闭合标签及禁止输出工具调用声明的文字、完整的 `<current_turn>`），历史按头尾保留，超长的 `[tool result]` 保留首尾、省略中间，保证不被 agy 的 128 KiB 尾部截断切掉。agy 1.5.19 实测约在 192 KiB 处自行截断请求。当前实现不再裁剪，也不再使用 `AGY_BRIDGE_MAX_PROMPT_BYTES` 分批预载；超长输入改由官方 `PreInvocation` 钩子在同一原生回合按步注入，见第 9 节与 [README.md](README.md) |
 
 ## 4. `usage.mjs` 并入的修复（U1–U6）
 
@@ -102,3 +102,7 @@ agent，并引入下表 D1–D3。Google 于 2026-11-30 在服务端撤回该 4 
 | D1 | `tool-gate.mjs` 取自 `d6656a0`，只改了一行注释：PreToolUse 钩子按名单放行（支持尾部 `*` 前缀），其余调用与无法解析的输入一律拒绝 |
 | D2 | `default-agent.mjs` 取自 `d6656a0`，写会话目录的 `AGENTS.md`、`.agents/skills.json` 与 `.agents/hooks.json`，Windows 上另写 `.agents/tool-gate.cmd`。省去了内容不变时跳过写入的改名写法、旧 agent 目录清理和放行 agy 全部工具的选项 |
 | D3 | 桥接回合只放行客户端工具 `mcp_bridge_<名称>`，纯文本回合与 `/usage` 一律拒绝；TUI 转录接受钩子拒绝与参数校验失败的记录，未被拒绝的 agy 自带工具调用仍返回 HTTP 502 |
+
+## 9. 单次生成多步输入与常驻终端复用
+
+本包据 `docs/decisions/009-inject-oversized-agy-input-steps.md` 移除 `AGY_BRIDGE_MAX_PROMPT_BYTES`、多批预载回合与批次游标恢复，改为通过 `input-steps.mjs` 与 agy 官方 `PreInvocation` 钩子在单次原生生成内按固定 144 KiB 步长注入完整请求；普通续接优先复用同一兼容的常驻 agy 终端，与活跃回合共用 `AGY_BRIDGE_MAX_PROCS` 名额，失效、回收或不兼容时回退到磁盘 `--conversation` 续接。当前行为见 [README.md](README.md)。

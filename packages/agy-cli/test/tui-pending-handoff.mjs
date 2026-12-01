@@ -30,7 +30,6 @@ async function createPendingToolTurn({ env, holdClose = false, keepOnAbort = tru
   const kit = await createBridgeKit({
     env,
     runTui: async (_file, args) => {
-      if (!args.mcp) return { ...answerKept(kit, conversations, args), text: "preload reply", inputTokens: 7, outputTokens: 2 }
       const result = answerKept(kit, conversations, args)
       if (!openedTool) {
         openedTool = true
@@ -373,30 +372,35 @@ test("edited history, foreign call IDs, and mismatched context cannot consume an
   assert.equal(kit.tuiRuns.at(-1).resume?.directory, original.directory)
 })
 
-test("continuing a pending tool turn after multi-batch history skips preloads and delivers the tool result once", async t => {
+test("continuing a pending tool turn after oversized inputSteps history resumes without re-injecting inputSteps and delivers the tool result once", async t => {
   const resultToken = "UNIQUE_LEMON_RESULT_8472"
+  const oversizedFiller = "filler line 0123456789abcdef\n".repeat(6000)
   const { kit, conversations, oldReplies, startupReplies } = await createPendingToolTurn({
-    env: { AGY_BRIDGE_MAX_PROMPT_BYTES: "4096" },
     probeStartupRetry: true,
     replyText: args => args.prompt.includes("One more detail.") ? "follow-up done" : "summary done",
   })
   t.after(() => kit.dispose())
   const init = scopedPendingInit()
   const initial = scopedPendingRequest({ messages: [
-    { role: "user", content: `The test word is lemon. ${"filler ".repeat(1500)}` },
+    { role: "user", content: `The test word is lemon.\n${oversizedFiller}` },
     { role: "assistant", content: "Noted." },
     { role: "user", content: "Read lemon.txt." },
   ] })
 
   const pending = await readSse(await kit.request(initial, init))
   assert.equal(pending.stopReason, "tool_use")
-  const initialRuns = kit.tuiRuns.length
-  assert.ok(initialRuns >= 3, "representative history should preload multiple text-only batches before the tool turn")
-  assert.ok(kit.tuiRuns.slice(0, -1).every(run => !run.mcp))
-  assert.ok(kit.tuiRuns.at(-1).mcp)
-  assert.ok(kit.tuiRuns.every(run => Buffer.byteLength(run.prompt) <= 4096))
+  assert.equal(kit.tuiRuns.length, 1)
+  const [openingRun] = kit.tuiRuns
+  assert.ok(openingRun.mcp)
+  assert.ok(Array.isArray(openingRun.inputSteps) && openingRun.inputSteps.length > 1)
+  assert.ok(openingRun.inputSteps.every(step => Buffer.byteLength(step) <= 144 * 1024))
+  assert.ok(!openingRun.prompt.includes("The test word is lemon."))
+  assert.ok(!openingRun.prompt.includes("filler line"))
+  const openingText = openingRun.inputSteps.join("")
+  assert.ok(openingText.includes("The test word is lemon."))
+  assert.ok(openingText.includes("Read lemon.txt."))
+  assert.doesNotMatch(openingText, /<prompt_batch\b/)
   const original = conversations[0]
-  const preloadPrompts = kit.tuiRuns.slice(0, -1).map(run => run.prompt)
 
   const steeredBody = withResultAndSteer(initial, pending.content, resultToken, "Summarize without reading more files.")
   const steeredRes = await kit.request(steeredBody, init)
@@ -405,28 +409,32 @@ test("continuing a pending tool turn after multi-batch history skips preloads an
   assert.equal(steeredReply.stop_reason, "end_turn")
   assert.deepEqual(steeredReply.content, [{ type: "text", text: "summary done" }])
   assert.equal(await oldReplies[0], null)
-  assert.equal(kit.tuiRuns[initialRuns - 1].signal.aborted, true)
-  assert.equal(kit.tuiRuns.length, initialRuns + 1)
+  assert.equal(kit.tuiRuns[0].signal.aborted, true)
+  assert.equal(kit.tuiRuns.length, 2)
 
-  const resumedRun = kit.tuiRuns[initialRuns]
+  const resumedRun = kit.tuiRuns[1]
   assert.ok(resumedRun.mcp)
   assert.equal(resumedRun.resume?.id, original.id)
   assert.equal(resumedRun.resume?.directory, original.directory)
-  assert.equal(resumedRun.resume?.inputs, initialRuns)
+  assert.equal(resumedRun.resume?.inputs, original.inputs)
+  assert.equal(resumedRun.inputSteps, undefined)
   assert.equal(startupReplies[0]?.error?.code, -32603)
-  assert.ok(!preloadPrompts.includes(resumedRun.prompt))
   assert.equal(resumedRun.prompt.split(resultToken).length - 1, 1)
   assert.match(resumedRun.prompt, /Summarize without reading more files\./)
-  assert.doesNotMatch(resumedRun.prompt, /<prompt_batch\b|filler filler/)
+  assert.doesNotMatch(resumedRun.prompt, /<prompt_batch\b|filler line/)
   assert.doesNotMatch(resumedRun.prompt, NO_FULL_REPLAY)
 
   const nextRes = await kit.request(after(steeredBody, steeredReply, "One more detail."), init)
   assert.equal(nextRes.status, 200)
-  assert.equal(kit.tuiRuns.length, initialRuns + 2)
-  assert.equal(kit.tuiRuns[initialRuns + 1].resume?.id, original.id)
-  assert.equal(kit.tuiRuns[initialRuns + 1].resume?.inputs, initialRuns + 1)
-  assert.equal(kit.tuiRuns.filter(run => !run.mcp).length, initialRuns - 1)
-  const totalDeliveries = kit.tuiRuns.reduce((sum, run) => sum + (run.prompt.split(resultToken).length - 1), 0)
+  assert.equal(kit.tuiRuns.length, 3)
+  assert.equal(kit.tuiRuns[2].resume?.id, original.id)
+  assert.equal(kit.tuiRuns[2].resume?.inputs, original.inputs + 1)
+  assert.equal(kit.tuiRuns[2].inputSteps, undefined)
+  assert.ok(kit.tuiRuns.every(run => run.mcp))
+  const totalDeliveries = kit.tuiRuns.reduce((sum, run) => {
+    const texts = [run.prompt, ...(run.inputSteps ?? [])].join("")
+    return sum + (texts.split(resultToken).length - 1)
+  }, 0)
   assert.equal(totalDeliveries, 1)
 })
 

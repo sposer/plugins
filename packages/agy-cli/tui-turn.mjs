@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto"
 import { fitTools } from "./tool-budget.mjs"
 import { runTui } from "./tui.mjs"
-import { recordedBatchPrefix } from "./history-batches.mjs"
 import { configuredTimeout, positiveTimeout, stableJSON, tokenCount } from "./bridge-util.mjs"
 import {
   extractToolResults,
@@ -26,9 +25,17 @@ import {
   rememberEndedCall,
   unregisterControlSession,
 } from "./tool-return.mjs"
-import { dropConversation, keepConversation } from "./kept-conversations.mjs"
+import {
+  claimLive,
+  coolConversation,
+  dropConversation,
+  keepConversation,
+  managedLiveCount,
+  releaseClaimedLive,
+} from "./kept-conversations.mjs"
 
-// AGY process slots include turns waiting for a client tool result.
+// AGY process slots cover active turns, hot-idle instances, and instances
+// whose native process is still closing.
 export function maxProcs() {
   return positiveTimeout(process.env.AGY_BRIDGE_MAX_PROCS, 16)
 }
@@ -45,6 +52,10 @@ export const FORWARD_THINKING = process.env.AGY_BRIDGE_THINKING !== "0"
 
 export const tuiTurns = new Set()
 export const tuiCalls = new Map()
+
+export function liveProcessCount() {
+  return tuiTurns.size + managedLiveCount()
+}
 
 // Bounded stderr events. Native error detail is opt-in; routine events do not carry request bodies.
 const EVENT_WINDOW_MS = 60_000
@@ -78,11 +89,12 @@ function zeroUsage() {
 // One native turn can outlive several HTTP responses. Its MCP callback blocks
 // until the client next attaches and returns the corresponding result.
 export class TuiTurn {
-  constructor(tools, body, identity, workDir, selection) {
+  constructor(tools, body, identity, workDir, selection, token = null) {
     this.tools = tools
     this.requestBody = body
     this.workDir = workDir
-    this.token = randomBytes(24).toString("hex")
+    this.token = typeof token === "string" && token ? token : randomBytes(24).toString("hex")
+    this.hotToken = this.tools.length ? this.token : null
     this.id = randomBytes(4).toString("hex")
     this.identity = identity
     this.instructions = systemText(body)
@@ -102,6 +114,10 @@ export class TuiTurn {
     this.reported = zeroUsage()
     this.usageWaiters = new Set()
     this.toolThinking = []
+    this.checkSubmitted = null
+    this.submissionCheckSeen = false
+    this.gateToolsUntilSubmitted = false
+    this.hasInputSteps = false
   }
 
   // Ends the native turn once; the first reason is the one reported.
@@ -119,15 +135,16 @@ export class TuiTurn {
     const tool = this.tools.find(tool => tool.name === name)
     if (this.abort.signal.aborted || this.ended || !tool) throw new Error("agy bridge: no such client tool in this native turn")
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("agy bridge: invalid tool arguments")
-    // decision: reject recovery tool calls until the transcript confirms the
-    // new USER_INPUT (refreshing on demand before the poll wakes); not gate
-    // only on PTY ready (exposes pre-submission old calls) or only on polled
-    // submitted_ms (rejects a fast new call arriving between polls). MCP
-    // tools/call carries no turn ID, so unproven pre-submission calls are
-    // refused and any old call arriving after USER_INPUT is indistinguishable;
-    // revisit when AGY tags MCP calls with a turn or input identifier.
-    if (this.recovering && this.phases.submitted_ms === undefined) {
-      const rejectMessage = "agy bridge: the resumed TUI has not confirmed the new request"
+    // decision: reject recovery, hot-rebound MCP, and multi-step long-input
+    // tool calls until the transcript confirms the new USER_INPUT (refreshing
+    // on demand before the poll wakes), and never allow calls while
+    // checkSubmitted is unattached; not gate only on PTY ready (exposes
+    // pre-submission or stale calls) or only on polled submitted_ms (rejects a
+    // fast new call arriving between polls). MCP tools/call carries no turn
+    // ID, so unproven pre-submission calls are refused; revisit when AGY tags
+    // MCP calls with a turn or input identifier.
+    if (this.gateToolsUntilSubmitted && this.phases.submitted_ms === undefined) {
+      const rejectMessage = "agy bridge: the native TUI has not confirmed the new request"
       const checkSubmitted = this.checkSubmitted
       if (!checkSubmitted) throw new Error(rejectMessage)
       let confirmed = false
@@ -215,77 +232,86 @@ export class TuiTurn {
 
   start(agy, options, cause) {
     tuiTurns.add(this)
-    logBridgeEvent("turn_start", { turn: this.id, model: options.model.slice(0, 128), ...(options.effort ? { effort: options.effort } : {}),
+    if (options.resume?.live) releaseClaimedLive(options.resume.live)
+    this.hasInputSteps = Array.isArray(options.inputSteps) && options.inputSteps.length > 0
+    this.gateToolsUntilSubmitted = Boolean(options.resume?.recovery || options.resume?.live || this.hasInputSteps)
+    this.checkSubmitted = null
+    this.submissionCheckSeen = false
+    logBridgeEvent("turn_start", {
+      turn: this.id,
+      model: options.model.slice(0, 128),
+      ...(options.effort ? { effort: options.effort } : {}),
       ...(options.agent ? { agent: options.agent } : {}),
-      tools: this.tools.length, images: options.parts ? options.parts.length - 1 : 0, ...(!options.resume && cause ? { replay: cause } : {}),
+      tools: this.tools.length,
+      images: options.parts ? options.parts.length - 1 : 0,
+      ...(!options.resume && cause ? { replay: cause } : {}),
       ...(options.resume ? { resumed: options.resume.inputs } : {}),
-      ...(options.batches.length > 1 ? { batches: options.batches.length } : {}) })
-    this.recovering = Boolean(options.resume?.recovery)
+      ...(options.resume?.live ? { hot: true } : {}),
+      ...(this.hasInputSteps ? { input_steps: options.inputSteps.length } : {}),
+    })
     this.closed = (async () => {
-      let event, loaded
-      const { batches, batchPlan, ...launch } = options
-      let batchIndex = batchPlan?.next ?? 0
+      let event
       try {
         const signal = this.abort.signal
-        const prelude = zeroUsage()
-        const withPrelude = usage => ({ ...usage, inputTokens: tokenCount(usage.inputTokens) + prelude.inputTokens,
-          outputTokens: tokenCount(usage.outputTokens) + prelude.outputTokens,
-          cacheReadTokens: tokenCount(usage.cacheReadTokens) + prelude.cacheReadTokens })
-        // decision: load earlier batches as text-only native turns; not as
-        // fragments in one editor submission because AGY caps the submitted text.
-        for (; batchIndex < batches.length - 1; batchIndex++) {
-          const result = await runTui(agy, { ...launch, signal, prompt: batches[batchIndex], parts: undefined, keep: true, resume: loaded ?? launch.resume })
-          if (!result.conversation) throw new Error("agy bridge: the native conversation was not kept after a history batch")
-          loaded = result.conversation
-          for (const key of ["inputTokens", "outputTokens", "cacheReadTokens"]) prelude[key] += tokenCount(result[key])
-        }
-        const mcp = this.tools.length ? { tools: this.tools, port: await ensureControlServer(), token: this.token } : undefined
+        const port = this.tools.length ? await ensureControlServer() : null
+        const mcp = this.tools.length ? { tools: this.tools, port, token: this.token } : undefined
         if (mcp) registerControlSession(this.token, this)
-        this.checkSubmitted = null
-        const result = await runTui(agy, { ...launch, signal, resume: loaded ?? launch.resume, mcp, observer: {
-          waiting: () => this.waiting(),
-          progress: usage => this.progress(withPrelude(usage)),
-          toolThinking: FORWARD_THINKING ? text => this.toolThinking.push(text) : undefined,
-          toolReturned: ordinal => this.returnedTools.get(ordinal),
-          toolRecorded: ordinal => { this.returnedTools.get(ordinal).recorded = true },
-          phase: name => { this.phases[`${name}_ms`] = Date.now() - this.startedAt },
-          submissionCheck: check => { this.checkSubmitted = check },
-        } })
-        loaded = undefined
-        event = { result: withPrelude(result) }
+        const result = await runTui(agy, {
+          ...options,
+          signal,
+          mcp,
+          observer: {
+            waiting: () => this.waiting(),
+            progress: usage => this.progress(usage),
+            toolThinking: FORWARD_THINKING ? text => this.toolThinking.push(text) : undefined,
+            toolReturned: ordinal => this.returnedTools.get(ordinal),
+            toolRecorded: ordinal => { this.returnedTools.get(ordinal).recorded = true },
+            phase: name => { this.phases[`${name}_ms`] = Date.now() - this.startedAt },
+            submissionCheck: check => {
+              if (check) this.submissionCheckSeen = true
+              this.checkSubmitted = check
+            },
+          },
+        })
+        event = { result }
       } catch (error) {
         const continued = error.conversation
-        if (continued && launch.keep) {
-          if (batchIndex < batches.length - 1) {
-            // decision: keep a cursor for the exact request; not a second copy
-            // of its prompt or a retry of already recorded history (ADR-006).
-            const next = batchIndex + 1
-            this.keepInterrupted(continued, { origin: batchPlan.origin, next, fingerprint: recordedBatchPrefix(batches, next) })
+        const canKeep = Boolean(
+          continued &&
+          options.keep &&
+          !error.partialSubmission &&
+          (!this.hasInputSteps || this.phases.submitted_ms !== undefined),
+        )
+        let pendingClose = null
+        if (options.resume?.live && options.resume.live !== continued?.live && options.resume.live.alive) {
+          if (continued?.directory === options.resume.directory) {
+            pendingClose = coolConversation(options.resume).closePromise
           } else {
-            this.keepInterrupted(continued)
+            dropConversation(options.resume)
           }
-        } else {
-          if (continued) dropConversation(continued)
-          if (loaded && loaded.directory !== continued?.directory) dropConversation(loaded)
         }
+        if (canKeep) this.keepInterrupted(continued, pendingClose)
+        else if (continued) dropConversation(continued, pendingClose)
         event = { error: this.endError(error) }
       } finally {
         unregisterControlSession(this.token)
         clearTimeout(this.toolTimer)
         for (const socket of this.sockets) socket.destroy()
         this.sockets.clear()
+        const completedLive = event?.result?.conversation?.live
+        if (completedLive) claimLive(completedLive)
         tuiTurns.delete(this)
         this.finish(event)
       }
     })()
   }
 
-  keepInterrupted(conversation, batch) {
+  keepInterrupted(conversation, pendingClose = null) {
     const callKey = this.pending?.recoveryKey
     const key = callKey ?? recoveryKey(this, this.requestBody.messages,
       continuationIds(this.identity.scope, trailingMessages(this.requestBody), extractToolResults(this.requestBody)))
     const resultNotRecorded = Boolean(this.lastReturnedTool && !this.lastReturnedTool.recorded)
-    keepConversation(key, { ...conversation, recovery: callKey ? "pending_result" : "retry", resultNotRecorded, batch })
+    keepConversation(key, { ...conversation, recovery: callKey ? "pending_result" : "retry", resultNotRecorded }, { pendingClose })
     this.retained = true
   }
 
@@ -297,7 +323,15 @@ export class TuiTurn {
       mcp_closed: ["the native TUI closed its tool call", 502],
       evicted: ["the native TUI turn gave up its slot while waiting for a tool result", 503],
     }[this.reason]
-    return ended ? Object.assign(new Error(`agy bridge: ${ended[0]}`), { statusCode: ended[1], phase: error.phase, nativeError: error.nativeError }) : error
+    return ended
+      ? Object.assign(new Error(`agy bridge: ${ended[0]}`), {
+          statusCode: ended[1],
+          phase: error.phase,
+          nativeError: error.nativeError,
+          ...(error.noRetry ? { noRetry: true } : {}),
+          ...(error.partialSubmission ? { partialSubmission: true } : {}),
+        })
+      : error
   }
 
   // decision: give the end of a turn to the request still reading it; not
