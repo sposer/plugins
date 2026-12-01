@@ -184,10 +184,11 @@ export function requestSessionScope(fetchInput, init) {
 }
 
 // A conversation continues only with the account, scope, instructions,
-// selection and working directory it began with, after the same messages.
+// selection (model, effort, agent) and working directory it began with,
+// after the same messages.
 export function conversationKey({ identity, instructions, selection, workDir }, messages) {
   return digest(stableJSON([identity.home ?? null, identity.scope, instructionsIdentity(instructions),
-    selection.model, selection.effort ?? null, workDir ?? null, historyKey(messages)]))
+    selection.model, selection.effort ?? null, selection.agent ?? null, workDir ?? null, historyKey(messages)]))
 }
 
 // Carry the same call identity through pending handoff and subsequent retries.

@@ -37,19 +37,20 @@ export function reportedFailures(screen) {
   })
 }
 
-export function launchCommand(agyPath, model, effort, pidFile, conversation) {
+export function launchCommand(agyPath, model, effort, pidFile, conversation, agent) {
   // decision: use native default mode with explicit denies; not plan because
   // agy rewrites the prompt as /plan and injects planning/artifact instructions.
   const args = [agyPath, "--model", model, "--log-file", "/dev/null"]
   if (conversation) args.push("--conversation", conversation)
+  if (agent) args.push("--agent", agent)
   if (effort) args.push("--effort", effort)
   // util-linux script creates a second session whose leader is its command
   // shell. exec preserves that PID and lets cleanup signal the entire PTY group.
   return `printf '%s' "$$" > ${quote(pidFile)} && exec ${args.map(quote).join(" ")}`
 }
 
-function launch(agyPath, model, effort, local, pidFile, conversation) {
-  const command = launchCommand(agyPath, model, effort, pidFile, conversation)
+function launch(agyPath, model, effort, local, pidFile, conversation, agent) {
+  const command = launchCommand(agyPath, model, effort, pidFile, conversation, agent)
   return spawn(SCRIPT, ["-q", "-e", "-E", "never", "-c", command, "/dev/null"], {
     ...local, stdio: ["pipe", "pipe", "ignore"],
   })
@@ -100,13 +101,13 @@ export class TuiPty {
   turnFailure
   stats = { chars: 0, pasteMode: false, deviceQueries: 0 }
 
-  constructor({ agyPath, model, effort, local, pidFile, resume, onWake }) {
+  constructor({ agyPath, model, effort, agent, local, pidFile, resume, onWake }) {
     this.#pidFile = pidFile
     this.#resume = Boolean(resume)
     // A redraw can arrive after paste, even if its banner was not in the startup screen window.
     this.#oldErrors = new Map(resume?.ptyErrors)
     this.#onWake = onWake
-    const child = launch(agyPath, model, effort, local, pidFile, resume?.id)
+    const child = launch(agyPath, model, effort, local, pidFile, resume?.id, agent)
     this.#child = child
     this.#closed = new Promise(resolve => child.once("close", resolve))
     child.once("error", () => {

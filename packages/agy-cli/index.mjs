@@ -26,16 +26,51 @@ import {
 } from "./request-normalize.mjs"
 import { requestSessionScope } from "./request-identity.mjs"
 import { tuiResponse } from "./tui-routing.mjs"
+import { CUSTOM_AGENT } from "./tui-workspace.mjs"
 import { authMethods, homeOfAuth, importSignIns, readUsageOf } from "./auth-flow.mjs"
 
 const PROVIDER_ID = "agy-cli"
 const NPM_ANTHROPIC = "@ai-sdk/anthropic"
+const CUSTOM_AGENT_OPTION = "custom_agent"
 
-export const AntigravityBridgePlugin = async () => {
+export const AntigravityBridgePlugin = async ({ magpie } = {}, options = {}) => {
   keepAgyCurrent(findAgy)
+  const customAgentOn = () => {
+    try {
+      const value = magpie?.option?.(PROVIDER_ID, CUSTOM_AGENT_OPTION)
+      if (typeof value === "boolean") return value
+    } catch {
+      // Older or non-Magpie host.
+    }
+    if (typeof options?.[CUSTOM_AGENT_OPTION] === "boolean") return options[CUSTOM_AGENT_OPTION]
+    return true
+  }
   return {
     auth: {
       provider: PROVIDER_ID,
+      // Magpie's provider switch (input.magpie.option), read per request so
+      // flipping it takes effect immediately without restarting or re-signing in.
+      options: [
+        {
+          key: CUSTOM_AGENT_OPTION,
+          label: "Use custom agent",
+          description: "Run agy TUI sessions on a private custom agent (main) with no built-in tools, avoiding agy's default tool declarations and hook overhead. Off: fall back to agy's default agent with the PreToolUse tool gate.",
+          default: true,
+          placement: "top",
+          labels: {
+            zh: "使用自定义 agent",
+            "zh-TW": "使用自訂 agent",
+            ja: "カスタムエージェントを使用",
+            de: "Eigenen Agent verwenden",
+          },
+          descriptions: {
+            zh: "在私有自定义 agent（main）上运行 agy TUI 会话，不暴露 agy 自带工具，也不经过 PreToolUse 钩子。关闭后立即回退到 agy 默认 agent 与工具门禁。",
+            "zh-TW": "在私有自訂 agent（main）上執行 agy TUI 工作階段，不暴露 agy 內建工具，也不經過 PreToolUse 鉤子。關閉後立即回退到 agy 預設 agent 與工具門禁。",
+            ja: "組み込みツールを持たない専用カスタムエージェント（main）で agy TUI セッションを実行し、既定ツール宣言とフックの負荷を省きます。オフにすると agy の既定エージェントとツールゲートにフォールバックします。",
+            de: "Führt agy-TUI-Sitzungen auf einem privaten Agent (main) ohne eingebaute Tools aus und spart Standard-Tool-Deklarationen und Hook-Overhead. Aus: Rückfall auf agys Standard-Agent mit Tool-Gate.",
+          },
+        },
+      ],
       // Magpie's hook for the CLI a plugin runs through: a sign-in on a
       // machine without agy (magpie in Docker) installs it first, into the
       // plugin's own folder (install.mjs). OpenCode ignores it.
@@ -117,7 +152,10 @@ export const AntigravityBridgePlugin = async () => {
             if (isOrchestrator(requestedModel)) return jsonError(400, orchestratorRefusal(requestedModel), undefined, { noRetry: true })
             const request = fetchInput instanceof Request ? fetchInput : undefined
             const headers = init.headers ?? request?.headers
-            const selection = selectTerminalModel(agy, requestedModel, body, headers)
+            const selection = {
+              ...selectTerminalModel(agy, requestedModel, body, headers),
+              agent: customAgentOn() ? CUSTOM_AGENT : null,
+            }
             return tuiResponse(agy, body, selection, {
               headers, signal: init.signal ?? request?.signal,
             }, { home, scope: requestSessionScope(fetchInput, init) })

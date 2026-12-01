@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { prepareTuiInput } from "./tui-input.mjs"
 import { TuiPty } from "./tui-pty.mjs"
 import { assertTranscriptExists, Transcript } from "./tui-transcript.mjs"
-import { bridgeModelName, bridgeToolNames, TuiWorkspace } from "./tui-workspace.mjs"
+import { bridgeModelName, bridgeToolNames, CUSTOM_AGENT, TuiWorkspace } from "./tui-workspace.mjs"
 
 // AGY 1.5.18 measured under a second to readiness and to the submitted row.
 // These bounds only end a terminal that never gets there.
@@ -29,13 +29,17 @@ function cancelled() {
 // or failure; the caller owns the returned conversation. resume takes it back
 // and continues its native conversation with this turn.
 export async function runTui(agyPath, {
-  prompt, parts, model, effort, signal, timeoutMs = 120_000, env = {}, mcp, observer = {}, keep = false, resume,
+  prompt, parts, model, effort, agent = CUSTOM_AGENT, signal, timeoutMs = 120_000, env = {}, mcp, observer = {}, keep = false, resume,
 }) {
   if (signal?.aborted) throw cancelled()
   if (process.platform !== "linux") throw tuiError("TUI mode requires Linux and util-linux script", 503)
   if (typeof model !== "string" || !model || typeof agyPath !== "string" || !agyPath) {
     throw tuiError("TUI mode requires an agy executable and model", 400)
   }
+  if (agent !== undefined && agent !== null && typeof agent !== "string") {
+    throw tuiError("invalid TUI agent name", 400)
+  }
+  const agentName = agent || null
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw tuiError("invalid TUI timeout", 400)
   const toolNames = bridgeToolNames(mcp)
   const allowedToolCalls = new Set(toolNames.map(bridgeModelName))
@@ -109,7 +113,7 @@ export async function runTui(agyPath, {
   }
   limit(Math.min(READY_TIMEOUT, timeoutMs))
   try {
-    const local = await workspace.prepare(env, mcp, toolNames)
+    const local = await workspace.prepare(env, mcp, toolNames, agentName)
     if (resume) await assertTranscriptExists(local.brain, resume.id)
     const { scratch, pidFile } = await workspace.prepareLaunch()
     const input = await prepareTuiInput(scratch, { prompt, parts, env: local.env })
@@ -117,7 +121,7 @@ export async function runTui(agyPath, {
     local.env = input.env
     check()
     pty = new TuiPty({
-      agyPath: path.resolve(agyPath), model, effort, local, pidFile, resume, onWake: abort,
+      agyPath: path.resolve(agyPath), model, effort, agent: agentName, local, pidFile, resume, onWake: abort,
     })
     while (!pty.ready) await pause(35)
     check()

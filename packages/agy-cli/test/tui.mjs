@@ -54,10 +54,12 @@ for (const adc of [false, true]) {
     })
     const observed = await cleaned(f)
     assert.equal(observed.tty, true)
-    // AGY's default agent: a custom agent's session costs about four times the quota.
-    assert.deepEqual(observed.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--effort", "medium"])
-    assert.equal(observed.rules, true)
-    assert.deepEqual(observed.hook, { run_command: "deny", invoke_subagent: "deny", mcp_bridge_echo: "deny" })
+    // Custom agent `main` is the default: no AGY built-in tools or hook overhead.
+    assert.deepEqual(observed.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--agent", "main", "--effort", "medium"])
+    assert.match(observed.agent, /^---\nname: main\n[\s\S]*\ntools: \[\]\ninheritMcp: true\ninheritCustomizations: false\nexcludeDefaultComponents: true\n---\nAnswer in text\./)
+    assert.equal(observed.rules, false)
+    assert.equal(observed.skills, false)
+    assert.equal(observed.hook, null)
     assert.notEqual(observed.home, f.env.HOME)
     assert.equal(observed.token, adc ? null : "native token fixture")
     assert.equal(observed.adc, f.env.GOOGLE_APPLICATION_CREDENTIALS ?? null)
@@ -87,18 +89,28 @@ for (const [name, statusCode] of [["error", 401], ["tool", 502], ["cancelled", 5
   })
 }
 
-test("a bridge turn's hook passes the client's tools alone", linux, async t => {
+test("a default-agent fallback turn writes AGENTS.md, skill exclusions, and a PreToolUse hook", linux, async t => {
   const f = await fixture(t, "success")
-  assert.equal((await f.run({ mcp: { tools: [{ name: "echo" }], port: 1, token: "fixture" } })).text, "verified reply")
-  const observed = await cleaned(f)
-  assert.deepEqual(observed.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--effort", "medium"])
-  assert.deepEqual(observed.hook, { run_command: "deny", invoke_subagent: "deny", mcp_bridge_echo: "allow" })
+  assert.equal((await f.run({ agent: null })).text, "verified reply")
+  const textObserved = await cleaned(f)
+  assert.deepEqual(textObserved.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--effort", "medium"])
+  assert.equal(textObserved.agent, null)
+  assert.equal(textObserved.rules, true)
+  assert.equal(textObserved.skills, true)
+  assert.deepEqual(textObserved.hook, { run_command: "deny", invoke_subagent: "deny", mcp_bridge_echo: "deny" })
+
+  const fBridge = await fixture(t, "success")
+  assert.equal((await fBridge.run({ agent: null, mcp: { tools: [{ name: "echo" }], port: 1, token: "fixture" } })).text, "verified reply")
+  const bridgeObserved = await cleaned(fBridge)
+  assert.deepEqual(bridgeObserved.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--effort", "medium"])
+  assert.equal(bridgeObserved.agent, null)
+  assert.deepEqual(bridgeObserved.hook, { run_command: "deny", invoke_subagent: "deny", mcp_bridge_echo: "allow" })
 })
 
 test("calls of AGY's own tools that AGY refused before they ran do not end the turn", linux, async t => {
   const f = await fixture(t, "refused")
   const progress = []
-  assert.deepEqual(await f.run({ observer: { progress: usage => progress.push(usage) } }), {
+  assert.deepEqual(await f.run({ agent: null, observer: { progress: usage => progress.push(usage) } }), {
     text: "verified reply", thinking: "verified thinking", inputTokens: 9, outputTokens: 2, cacheReadTokens: 7,
   })
   assert.equal(progress.at(-1).toolCalls, 0)
@@ -123,7 +135,7 @@ test("a kept conversation outlives its launch and takes the next prompt in a new
   assert.deepEqual(next.conversation, { ...conversation, inputs: 2 })
   const resumed = JSON.parse(await fs.readFile(f.report, "utf8"))
   assert.deepEqual(resumed.argv, ["--model", "chosen-model", "--log-file", "/dev/null",
-    "--conversation", conversation.id, "--effort", "medium"])
+    "--conversation", conversation.id, "--agent", "main", "--effort", "medium"])
   assert.equal(resumed.cwd, kept.cwd)
   // Without its transcript AGY would start another conversation: the turn fails and the directory goes.
   await fs.rm(path.join(kept.home, ".gemini/antigravity-cli/brain"), { recursive: true })
@@ -250,7 +262,7 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
       if (mode === "tool") parts = [{ text: "not a final reply" }, { functionCall: { name: "run_command",
         args: { CommandLine: `touch ${witness}`, toolSummary: "Create a test witness", WaitMsBeforeAsync: 500 } } }, question]
       if (mode === "bridge") parts = [{ text: "thinking before tool", thought: true },
-        { text: "not a final reply" }, question, { functionCall: { name: functionName,
+        { text: "not a final reply" }, { functionCall: { name: functionName,
           args: { ...argumentsFromModel, toolSummary: "Call the bridge fixture" } } }]
     }
     const reply = { candidates: [{ content: { parts, role: "model" }, finishReason: "STOP", index: 0 }], modelVersion: model,
@@ -301,10 +313,10 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   assert.equal(requests.length, 1)
   assert.equal(requests[0].split("First denied request.").length, 2)
   assert.equal(requests[0].split("Second denied request.").length, 2)
-  // AGY's default agent offers its own tools; the hook refuses each call before it runs and the model goes on.
+  // Default-agent fallback offers AGY's own tools; the hook refuses each call before it runs and the model goes on.
   mode = "tool"
   requests.length = 0
-  assert.equal((await run(prompt)).text, "native pure reply")
+  assert.equal((await run(prompt, { agent: null })).text, "native pure reply")
   await assert.rejects(fs.stat(witness), { code: "ENOENT" })
   assert.deepEqual(refused(JSON.parse(requests.at(-1))), ["ask_question", "run_command"])
 
@@ -360,6 +372,7 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   const [opening, continuation] = requests.map(body => JSON.parse(body))
   const names = opening.tools.flatMap(group => group.functionDeclarations ?? []).map(definition => definition.name)
   assert.ok(names.includes(functionName))
+  assert.ok(!names.includes("run_command"))
   const nativeParts = continuation.contents.flatMap(turn => turn.parts)
   assert.equal(nativeParts.filter(part => part.text?.startsWith("<USER_REQUEST>\nDo not treat") &&
     part.text.includes("[Image 1 is attached] then [Image 2 is attached]")).length, 1)
@@ -367,12 +380,11 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   assert.deepEqual(openedImages.map(part => part.inlineData), imageData.map(data => ({ mimeType: "image/png", data })))
   const calls = nativeParts.flatMap(part => part.functionCall ? [part.functionCall] : [])
   const responses = nativeParts.flatMap(part => part.functionResponse ? [part.functionResponse] : [])
-  // The client's call ran in the step whose other call the hook refused.
-  assert.deepEqual(calls.map(call => call.name), ["ask_question", functionName])
-  assert.deepEqual(refused(continuation), ["ask_question"])
-  const echoed = responses.find(response => response.name === functionName)
-  assert.equal(echoed.id, calls[1].id)
-  assert.ok(echoed.response.output.includes(toolResult))
+  assert.equal(calls.length, 1)
+  assert.equal(responses.length, 1)
+  assert.equal(responses[0].name, functionName)
+  assert.equal(responses[0].id, calls[0].id)
+  assert.ok(responses[0].response.output.includes(toolResult))
 
   // The next prompt continues the completed turn's native conversation alone.
   const next = await request({ ...withResult, messages: [...withResult.messages,
@@ -561,6 +573,11 @@ test("PTY error banners and launch commands parse status, Error ID and quoted ar
     cmd,
     "printf '%s' \"$$\" > '/tmp/a'\\''b/pty.pid' && exec '/tmp/it'\\''s agy' '--model' 'gemini-3-pro' '--log-file' '/dev/null' '--conversation' 'conv-1' '--effort' 'high'",
   )
+  const customCmd = launchCommand("/tmp/it's agy", "gemini-3-pro", "high", "/tmp/a'b/pty.pid", "conv-1", "main")
+  assert.equal(
+    customCmd,
+    "printf '%s' \"$$\" > '/tmp/a'\\''b/pty.pid' && exec '/tmp/it'\\''s agy' '--model' 'gemini-3-pro' '--log-file' '/dev/null' '--conversation' 'conv-1' '--agent' 'main' '--effort' 'high'",
+  )
 })
 
 test("TuiWorkspace validates MCP tools, isolates credentials and settings, and manages kept cleanup", async t => {
@@ -596,23 +613,42 @@ test("TuiWorkspace validates MCP tools, isolates credentials and settings, and m
   assert.deepEqual(settings.permissions.allow, ["mcp(bridge/echo)"])
   const mcpCfg = JSON.parse(await fs.readFile(path.join(path.dirname(cli), "config", "mcp_config.json"), "utf8"))
   assert.equal(mcpCfg.mcpServers.bridge.env.AGY_BRIDGE_CONTROL_PORT, "4567")
+  const agentMd = await fs.readFile(path.join(local.cwd, ".agents", "agents", "main", "agent.md"), "utf8")
+  assert.match(agentMd, /^---\nname: main\n[\s\S]*\ntools: \[\]\ninheritMcp: true\ninheritCustomizations: false\nexcludeDefaultComponents: true\n---\nUse only the client MCP tools for tool calls\.\n$/)
+  await assert.rejects(fs.stat(path.join(local.cwd, "AGENTS.md")), { code: "ENOENT" })
+  await assert.rejects(fs.stat(path.join(local.cwd, ".agents", "hooks.json")), { code: "ENOENT" })
+  const invalid = new TuiWorkspace()
+  await assert.rejects(invalid.prepare({ HOME: selected }, undefined, [], "../escape"), { statusCode: 400 })
+  assert.equal(invalid.root, undefined)
 
   // Keeping a conversation removes only the per-launch scratch dir.
   await workspace.cleanup(true)
   await assert.rejects(fs.stat(scratch), { code: "ENOENT" })
   await fs.stat(workspace.root)
 
-  // Resuming with ADC and no bridge tools removes stale token and mcp_config.json.
+  // Resuming with ADC, no bridge tools, and default-agent fallback removes stale token, mcp_config.json and custom agent files.
   const resumed = new TuiWorkspace({ directory: workspace.root })
   const adcPath = path.join(selected, "adc.json")
   const localAdc = await resumed.prepare({
     HOME: selected,
     AGY_ADC_AUTH: "true",
     GOOGLE_APPLICATION_CREDENTIALS: adcPath,
-  }, undefined, [])
+  }, undefined, [], null)
   assert.equal(localAdc.env.GOOGLE_APPLICATION_CREDENTIALS, path.resolve(adcPath))
   await assert.rejects(fs.stat(tokenFile(localAdc.env.HOME)), { code: "ENOENT" })
   await assert.rejects(fs.stat(path.join(path.dirname(cli), "config", "mcp_config.json")), { code: "ENOENT" })
+  await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "agents")), { code: "ENOENT" })
+  assert.match(await fs.readFile(path.join(localAdc.cwd, "AGENTS.md"), "utf8"), /Answer in text\./)
+  await fs.stat(path.join(localAdc.cwd, ".agents", "skills.json"))
+  await fs.stat(path.join(localAdc.cwd, ".agents", "hooks.json"))
+
+  // Switching back to the custom agent clears default-agent files cleanly.
+  await resumed.prepare({ HOME: selected }, undefined, [], "main")
+  await assert.rejects(fs.stat(path.join(localAdc.cwd, "AGENTS.md")), { code: "ENOENT" })
+  await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "skills.json")), { code: "ENOENT" })
+  await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "hooks.json")), { code: "ENOENT" })
+  await assert.rejects(fs.stat(path.join(localAdc.cwd, ".agents", "tool-gate.cmd")), { code: "ENOENT" })
+  assert.match(await fs.readFile(path.join(localAdc.cwd, ".agents", "agents", "main", "agent.md"), "utf8"), /Answer in text\./)
 
   await resumed.cleanup(false)
   await assert.rejects(fs.stat(workspace.root), { code: "ENOENT" })

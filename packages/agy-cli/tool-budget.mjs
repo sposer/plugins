@@ -1,8 +1,8 @@
 // agy holds every MCP tool it loads into one customization budget of 20,000
 // tokens, counted as ceil(UTF-8 bytes / 3). Over it, agy drops whole tools,
 // the largest first, so the best-documented ones (bash, a canvas's write
-// tool) vanish from the model's function list, and with agy's own tools denied
-// (default-agent.mjs) there is no other way to reach them (plugins#1140).
+// tool) vanish from the model's function list, and with agy's own tools
+// withheld or denied (tui-workspace.mjs, default-agent.mjs) there is no other way to reach them (plugins#1140).
 // fitTools trims the tools' prose instead, so every tool and every bit of its
 // schema stays: names, property names, types, enums, required, items, anyOf
 // and the bounds all go as the client wrote them. Only descriptions are

@@ -45,7 +45,7 @@ test("queries only the structured command in a private, restricted workspace and
     assert.notEqual(actual.options.env, f.env)
   }
   assert.deepEqual(logs[0].args, ["--version"])
-  // agy's default agent: a custom agent's session costs about four times the quota.
+  // /usage runs on agy's default agent: it invokes no model turn.
   assert.deepEqual(logs[1].args.slice(0, -1), ["-p", "/usage", "--output-format", "json", "--print-timeout"])
   assert.match(logs[1].args.at(-1), /^\d+s$/)
   assert.equal(logs[1].hook, "deny")

@@ -1,5 +1,7 @@
-// Every agy session the plugin opens runs on agy's default agent, with its
-// constraints in the session's folder (docs/decisions/005-run-agy-on-its-default-agent.md):
+// Prepares a session folder for agy's default agent (used by /usage and by TUI
+// sessions when the custom_agent option is turned off; see
+// docs/decisions/005-run-agy-on-its-default-agent.md and
+// docs/decisions/008-default-to-custom-main-agent.md):
 // - AGENTS.md, the instructions: agy loads it as a workspace rule into the
 //   system instruction.
 // - .agents/skills.json excludes agy's bundled skills from the prompt.
@@ -7,10 +9,6 @@
 //   tool call but the ones named. The default agent offers all of agy's own
 //   tools and no setting takes them away; a denied call fails before it runs
 //   and the model goes on in the same turn.
-// decision: the default agent with rules and a hook; not a custom agent
-// (--agent, .agents/agents/*) because from agy 1.5.17 its session costs about
-// four times the quota (google-antigravity/antigravity-cli#1890). Revisit when
-// agy bills a custom agent's session as it does the default agent's.
 import fs from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"

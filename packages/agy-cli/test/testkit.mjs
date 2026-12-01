@@ -256,7 +256,10 @@ export async function createBridgeKit(options = {}) {
     const root = moduleAt(INDEX_URL.href)
     await root.link((specifier, ref) => moduleAt(specifier.startsWith(".") ? new URL(specifier, ref.identifier).href : specifier))
     await root.evaluate()
-    kit.plugin = await root.namespace.AntigravityBridgePlugin()
+    kit.plugin = await root.namespace.AntigravityBridgePlugin(
+      options.magpie ? { magpie: options.magpie } : undefined,
+      options.pluginOptions,
+    )
     const loader = await kit.plugin.auth.loader()
     kit.models = ctx => kit.plugin.provider.models(undefined, ctx)
     kit.fetch = (input, init) => loader.fetch(input, init)

@@ -251,7 +251,7 @@ function modelFamilyId(model) {
 
 // Orchestrator pairs a planner (Carbon or Argon) with Gemini 4 Hydrogen,
 // which applies edits and runs builds with agy's own tools. The bridge's session
-// lets only the client's tools run (default-agent.mjs), so the handoff
+// lets only the client's tools run (tui-workspace.mjs, default-agent.mjs), so the handoff
 // can't happen here and an Orchestrator turn is its planner alone, at a fixed
 // thinking level. It isn't listed, and a request naming it is told which
 // model it would really get.

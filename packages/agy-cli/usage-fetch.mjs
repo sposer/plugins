@@ -152,8 +152,8 @@ export async function fetchUsage(agy, {
   let pendingTreeKill = null
   try {
     await fs.chmod(directory, 0o700)
-    // agy's default agent, as every session the plugin opens (default-agent.mjs):
-    // /usage is agy's own command, and should a model ever see it, no tool runs.
+    // agy's default agent (default-agent.mjs): /usage is agy's own command,
+    // runs no model turn, and should a model ever see it, no tool runs.
     const hookEnv = await writeDefaultAgentFiles(directory, { instructions: "Do not run model prompts or tools.", allowed: [] })
     if (process.platform === "win32") {
       await fs.writeFile(path.join(directory, "open.cmd"), "@exit /b 1\r\n")

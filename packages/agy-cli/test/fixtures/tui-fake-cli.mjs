@@ -5,14 +5,22 @@ import path from 'node:path';
 const { HOME, CASE, STARTED, ADC, ORIGINAL } = process.env;
 const token = home => path.join(home, '.gemini/antigravity-cli/antigravity-oauth-token');
 const cli = path.dirname(token(HOME));
-// The decision of the session's PreToolUse hook on a call, run as AGY runs it.
-const hooks = JSON.parse(fs.readFileSync('.agents/hooks.json', 'utf8'));
-const decide = name => JSON.parse(spawnSync('sh', ['-c', hooks['magpie-tool-gate'].PreToolUse[0].hooks[0].command], {
-  input: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name, args: {} } }), encoding: 'utf8',
-}).stdout).decision;
+// The decision of the session's PreToolUse hook on a call, when running on the default agent.
+const hook = fs.existsSync('.agents/hooks.json') ? (() => {
+  const hooks = JSON.parse(fs.readFileSync('.agents/hooks.json', 'utf8'));
+  const decide = name => JSON.parse(spawnSync('sh', ['-c', hooks['magpie-tool-gate'].PreToolUse[0].hooks[0].command], {
+    input: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name, args: {} } }), encoding: 'utf8',
+  }).stdout).decision;
+  return Object.fromEntries(['run_command', 'invoke_subagent', 'mcp_bridge_echo'].map(name => [name, decide(name)]));
+})() : null;
+const agentFlag = process.argv.indexOf('--agent');
+const agentName = agentFlag >= 0 ? process.argv[agentFlag + 1] : null;
+const agentFile = agentName ? path.join('.agents', 'agents', agentName, 'agent.md') : null;
 const attest = {
-  hook: Object.fromEntries(['run_command', 'invoke_subagent', 'mcp_bridge_echo'].map(name => [name, decide(name)])),
+  hook,
+  agent: agentFile && fs.existsSync(agentFile) ? fs.readFileSync(agentFile, 'utf8') : null,
   rules: fs.existsSync('AGENTS.md'),
+  skills: fs.existsSync('.agents/skills.json'),
   argv: process.argv.slice(2), tty: process.stdin.isTTY, cwd: process.cwd(), home: HOME, pid: process.pid,
   settings: JSON.parse(fs.readFileSync(path.join(cli, 'settings.json'))),
   token: fs.existsSync(token(HOME)) ? fs.readFileSync(token(HOME), 'utf8') : null,

@@ -216,6 +216,7 @@ export class TuiTurn {
   start(agy, options, cause) {
     tuiTurns.add(this)
     logBridgeEvent("turn_start", { turn: this.id, model: options.model.slice(0, 128), ...(options.effort ? { effort: options.effort } : {}),
+      ...(options.agent ? { agent: options.agent } : {}),
       tools: this.tools.length, images: options.parts ? options.parts.length - 1 : 0, ...(!options.resume && cause ? { replay: cause } : {}),
       ...(options.resume ? { resumed: options.resume.inputs } : {}),
       ...(options.batches.length > 1 ? { batches: options.batches.length } : {}) })
@@ -384,7 +385,8 @@ export class TuiTurn {
     const { results, userSteered } = inspectToolTurn([{ block: blocks[0], call, result: toolResult(blocks[0]) }], body)
     // A changed catalog or a new instruction needs a new native turn, not an edit to an MCP result.
     if (userSteered || this.workDir !== workDir || this.selection.model !== selection.model ||
-      this.selection.effort !== selection.effort || !sameInstructions(this.instructions, systemText(body)) ||
+      this.selection.effort !== selection.effort || (this.selection.agent ?? null) !== (selection.agent ?? null) ||
+      !sameInstructions(this.instructions, systemText(body)) ||
       stableJSON(this.tools) !== stableJSON(tools) || results.some(({ result }) => resultHasImage(result))) return false
     this.requestBody = body
     const returned = { isError: results[0].result.isError, recorded: false }

@@ -88,11 +88,14 @@ A1–A16、U1–U6 逐项并入。两边都有、且 `acb8d84` 写法更新的�
 3. **切换顺序**：先安装新包，确认新 provider 能返回 200，再逐个改模型名；旧包最后移除。
 
 原生 TUI 不续接旧包的本地进程或会话记录；本包只续接自己在当前进程内保留的原生会话，其余新用户回合使用请求所带的历史。
-## 8. 默认 agent 文件（D1–D3）
+## 8. 默认 agent 回退与私有自定义 agent（D1–D3）
 
-agy 自 1.5.17 起对自定义 agent 的会话按约 4 倍额度计费，本包因此让 TUI 与 `/usage`
-都在默认 agent 上运行，删除了 `magpie-tui-bridge`、`magpie-usage` 两个自定义 agent。
-取舍记录在仓库的 `docs/decisions/005-run-agy-on-its-default-agent.md`。
+agy 自 1.5.17 起曾对自定义 agent 的会话按约 4 倍额度计费，本包当时据
+`docs/decisions/005-run-agy-on-its-default-agent.md` 将 TUI 与 `/usage` 切到默认
+agent，并引入下表 D1–D3。Google 于 2026-11-30 在服务端撤回该 4 倍计费变更后，本包
+据 `docs/decisions/008-default-to-custom-main-agent.md` 将 TUI 默认改回工作目录内的
+私有自定义 agent（`main`，`tools: []`），同时保留 D1–D3 作为关闭 `custom_agent` 开关
+时的热回退路径；`/usage` 仍运行在默认 agent 上。
 
 | 编号 | 内容 |
 |---|---|

@@ -112,10 +112,14 @@ back off for 10 minutes at first, doubling up to six hours.
   and drops format, private-use and unassigned characters, among others,
   before the model sees it. The terminal uses a
   separate home and working directory, without loading your usual settings or
-  MCP configuration. Sessions run on agy's default agent, because from agy
-  1.5.17 a custom agent's session counts about four times the quota; the
-  plugin writes `AGENTS.md` instructions into the working directory and
-  excludes agy's bundled skills. The plugin cleans up the process when the
+  MCP configuration. Sessions run by default on a private custom agent (`main`,
+  `tools: []`) in the working directory, exposing only the client tools
+  declared by the request. Turning off the **Use custom agent** switch
+  (`custom_agent`) at the top of the provider panel falls back immediately to
+  agy's default agent, using `AGENTS.md`, bundled skill exclusions and a
+  PreToolUse hook to block agy's built-in tools. Kept conversations are not
+  resumed across an agent-mode switch. `/usage` quota queries continue to run
+  on the default agent. The plugin cleans up the process when the
   turn ends, and the temporary directory of any conversation it does not keep.
   Control characters in the history reach the editor as Unicode control
   pictures such as `␛`, as plain text.
@@ -129,11 +133,13 @@ back off for 10 minutes at first, doubling up to six hours.
   that changes direction while a tool is pending can also continue in that
   recorded conversation. It must carry the same history and pending call ID;
   without a result, it must also identify the session and send a new user task.
-  The new input goes to the terminal, not to the old tool socket. agy's
-  own tools (commands, files, subagents, questions to the terminal user and
-  others) stay in the model's tool list, so every model request carries their
-  declarations; the session's PreToolUse hook refuses each such call before it
-  runs, and the model goes on in the same turn. A text-only turn refuses every
+  The new input goes to the terminal, not to the old tool socket. On the
+  default custom agent, agy's own tools (commands, files, subagents, questions
+  to the terminal user and others) are absent from the model's tool list, and a
+  text-only turn exposes no tools. When **Use custom agent** is turned off to
+  fall back to the default agent, those declarations are sent with every
+  request; the session's PreToolUse hook refuses each such call before it runs,
+  and the model goes on in the same turn, while a text-only turn refuses every
   tool call.
 - **Usage**: Each response reports the input, output and cache-read tokens of
   the native steps completed since the previous response; a response with no

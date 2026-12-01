@@ -3,7 +3,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { test } from "node:test"
 import { baseBody, createBridgeKit, MESSAGES_URL, readSse } from "./testkit.mjs"
-import { request } from "./tui-fixtures.mjs"
+import { after, answerKept, request, waitAbort, withResult } from "./tui-fixtures.mjs"
 // Aggregate the split TUI suites under the existing agy-cli.test.mjs entry.
 import "./tui-retention.mjs"
 import "./tui-tool-return.mjs"
@@ -135,4 +135,122 @@ test("the native process limit rejects excess turns and cancellation releases a 
   assert.equal((await turn).status, 499)
   assert.equal((await readSse(await kit.request(request))).stopReason, "end_turn")
   assert.equal(kit.tuiRuns.length, 2)
+})
+
+test("custom_agent option defaults to main, hot-switches per request, and satisfies Magpie metadata bounds", async t => {
+  let enabled = true
+  const launches = []
+  const kit = await createBridgeKit({
+    magpie: { option: (provider, key) => provider === "agy-cli" && key === "custom_agent" ? enabled : undefined },
+    onTuiLaunch: args => launches.push(args[args.indexOf("-c") + 1]),
+  })
+  t.after(() => kit.dispose())
+
+  const option = kit.plugin.auth.options?.find(item => item.key === "custom_agent")
+  assert.ok(option)
+  assert.equal(option.default, true)
+  assert.equal(option.placement, "top")
+  assert.match(option.key, /^[a-z0-9_-]{1,40}$/)
+  assert.ok(option.label.length > 0 && option.label.length <= 60)
+  assert.ok(option.description.length > 0 && option.description.length <= 300)
+  assert.ok(option.labels?.zh && option.descriptions?.zh)
+
+  const agentFlag = command => command.match(/'--agent' '([^']+)'/)?.[1] ?? null
+
+  await kit.request(request)
+  assert.equal(agentFlag(launches.at(-1)), "main")
+
+  enabled = false
+  await kit.request(request)
+  assert.equal(agentFlag(launches.at(-1)), null)
+
+  enabled = true
+  await kit.request(request)
+  assert.equal(agentFlag(launches.at(-1)), "main")
+
+  // Older or throwing hosts fall back to pluginOptions, then default true.
+  const fallbackFalse = await createBridgeKit({
+    magpie: { option: () => { throw new Error("unsupported host") } },
+    pluginOptions: { custom_agent: false },
+    runTui: async () => ({ text: "ok" }),
+  })
+  t.after(() => fallbackFalse.dispose())
+  assert.equal((await fallbackFalse.request({ ...request, stream: false })).status, 200)
+  assert.equal(fallbackFalse.tuiRuns[0].agent, null)
+
+  const fallbackDefault = await createBridgeKit({
+    magpie: { option: () => "not-a-boolean" },
+    runTui: async () => ({ text: "ok" }),
+  })
+  t.after(() => fallbackDefault.dispose())
+  assert.equal((await fallbackDefault.request({ ...request, stream: false })).status, 200)
+  assert.equal(fallbackDefault.tuiRuns[0].agent, "main")
+})
+
+test("switching custom_agent isolates kept conversations across agent modes", async t => {
+  let enabled = true
+  const conversations = []
+  const kit = await createBridgeKit({
+    magpie: { option: (provider, key) => provider === "agy-cli" && key === "custom_agent" ? enabled : undefined },
+    runTui: (_file, args) => answerKept(kit, conversations, args),
+  })
+  t.after(() => kit.dispose())
+
+  const opening = { ...request, stream: false, system: "Answer in one word." }
+  const first = await (await kit.request(opening)).json()
+  assert.equal(kit.tuiRuns[0].agent, "main")
+
+  const next = after(opening, first, "Spell it backwards.")
+  enabled = false
+  assert.equal((await kit.request(next)).status, 200)
+  assert.equal(kit.tuiRuns[1].agent, null)
+  assert.equal(kit.tuiRuns[1].resume, undefined)
+  assert.match(kit.tuiRuns[1].prompt, /The test word is lemon\./)
+
+  // The original custom-agent conversation stays intact and resumable when switched back.
+  enabled = true
+  assert.equal((await kit.request(next)).status, 200)
+  assert.equal(kit.tuiRuns[2].agent, "main")
+  assert.equal(kit.tuiRuns[2].resume?.id, conversations[0].id)
+})
+
+test("switching custom_agent while a tool call is pending closes the live turn and starts a fresh replay", async t => {
+  let enabled = true
+  const conversations = []
+  const oldReplies = []
+  const kit = await createBridgeKit({
+    magpie: { option: (provider, key) => provider === "agy-cli" && key === "custom_agent" ? enabled : undefined },
+    runTui: async (_file, args) => {
+      const result = answerKept(kit, conversations, args)
+      args.observer?.phase("ready")
+      args.observer?.phase("submitted")
+      if (kit.tuiRuns.length === 1) {
+        args.observer?.progress({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, steps: 1, toolCalls: 1 })
+        const reply = kit.control({ token: args.mcp.token, kind: "call", name: args.mcp.tools[0].name, arguments: { path: "lemon.txt" } })
+        oldReplies.push(reply)
+        await Promise.race([reply, waitAbort(args.signal)])
+        throw Object.assign(new Error("turn cancelled"), { statusCode: 499, conversation: result.conversation })
+      }
+      return { ...result, text: "replayed on default" }
+    },
+  })
+  t.after(() => kit.dispose())
+
+  const initial = baseBody({ messages: [
+    { role: "user", content: "The test word is lemon." },
+    { role: "assistant", content: "Noted." },
+    { role: "user", content: "Read lemon.txt." },
+  ] })
+  const pending = await readSse(await kit.request(initial))
+  assert.equal(pending.stopReason, "tool_use")
+  assert.equal(kit.tuiRuns[0].agent, "main")
+
+  enabled = false
+  const res = await kit.request(withResult(initial, pending.content, "lemon found"))
+  assert.equal(res.status, 200)
+  assert.equal(await oldReplies[0], null)
+  assert.equal(kit.tuiRuns.length, 2)
+  assert.equal(kit.tuiRuns[1].agent, null)
+  assert.equal(kit.tuiRuns[1].resume, undefined)
+  assert.match(kit.tuiRuns[1].prompt, /lemon found/)
 })

@@ -1,8 +1,7 @@
-// Every agy session runs on agy's default agent (default-agent.mjs): a custom
-// agent's session costs about four times the quota from agy 1.5.17
-// (google-antigravity/antigravity-cli#1890). Its instructions are AGENTS.md,
-// and tool-gate.mjs, run by agy as a PreToolUse hook, denies every tool but
-// the ones named.
+// Default-agent folder files (default-agent.mjs): used by /usage and by TUI
+// sessions when the custom_agent option is turned off (ADR-005, ADR-008).
+// Its instructions are AGENTS.md, and tool-gate.mjs, run by agy as a
+// PreToolUse hook, denies every tool but the ones named.
 //
 // bun test ./default-agent.mjs
 

@@ -14,6 +14,10 @@ const OWNER = { pid: process.pid, origin: Math.round(performance.timeOrigin) }
 const SWEEP_EVERY = 60 * 60 * 1000
 let sweptAt = -Infinity
 const BRIDGE_SERVER = "bridge"
+export const CUSTOM_AGENT = "main"
+const CUSTOM_AGENT_NAME_RE = /^[a-zA-Z0-9_-]+$/
+const BRIDGE_AGENT_DESCRIPTION = "Bridges only client-declared tools"
+const TEXT_AGENT_DESCRIPTION = "Answers in text without tools"
 const BRIDGE_INSTRUCTIONS = "Use only the client MCP tools for tool calls."
 const TEXT_INSTRUCTIONS = "Answer in text. Every tool is turned off in this session."
 const MCP_SERVER_PATH = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url))
@@ -59,9 +63,59 @@ async function sweep() {
   }
 }
 
+function normalizeAgentName(agent) {
+  const name = agent === undefined ? CUSTOM_AGENT : agent
+  if (name === null || name === "") return null
+  if (typeof name !== "string" || !CUSTOM_AGENT_NAME_RE.test(name)) {
+    throw tuiError("invalid TUI agent name", 400)
+  }
+  return name
+}
+
+// Writes a private custom agent definition under .agents/agents/<name>/agent.md
+// and clears default-agent files so neither layout leaks across workspace reuse.
+async function writeCustomAgentFiles(cwd, { name, instructions, bridge }) {
+  const agentName = normalizeAgentName(name)
+  if (!agentName) throw tuiError("invalid TUI agent name", 400)
+  const agents = path.join(cwd, ".agents")
+  const agentsDir = path.join(agents, "agents")
+  const agentDir = path.join(agentsDir, agentName)
+  await fs.rm(path.join(cwd, "AGENTS.md"), { force: true })
+  await fs.rm(path.join(agents, "skills.json"), { force: true })
+  await fs.rm(path.join(agents, "hooks.json"), { force: true })
+  await fs.rm(path.join(agents, "tool-gate.cmd"), { force: true })
+  await fs.rm(agentsDir, { force: true, recursive: true })
+  await fs.mkdir(agentDir, { recursive: true, mode: 0o700 })
+  await fs.writeFile(path.join(agentDir, "agent.md"), [
+    "---",
+    `name: ${agentName}`,
+    `description: ${bridge ? BRIDGE_AGENT_DESCRIPTION : TEXT_AGENT_DESCRIPTION}`,
+    "mainAgent: true",
+    "subagent: false",
+    "tools: []",
+    "inheritMcp: true",
+    "inheritCustomizations: false",
+    "excludeDefaultComponents: true",
+    "---",
+    instructions,
+    "",
+  ].join("\n"), { mode: 0o600 })
+}
+
 // Writes the private configuration of one launch. A kept conversation's
 // directory gets it again: its MCP port and token belong to the new turn.
-export async function setupWorkspace(root, env, mcp, toolNames) {
+// decision: default TUI sessions to a private custom agent (`main`) with
+// `tools: []` and keep agy's default agent behind the `custom_agent` option;
+// not stay on the default agent only (ADR-005) because Google reverted the
+// 4x custom-agent quota billing on 2026-11-30 (antigravity-cli#1890) and the
+// custom agent removes agy's built-in tool declarations and PreToolUse hook
+// spawns; not drop the default-agent fallback because upstream custom-agent
+// billing or discovery semantics can regress without a plugin release.
+// Revisit when agy exposes a stable non-agent flag to strip built-in tools
+// or when the default-agent fallback is no longer needed
+// (docs/decisions/008-default-to-custom-main-agent.md).
+export async function setupWorkspace(root, env, mcp, toolNames, agent = CUSTOM_AGENT) {
+  const agentName = normalizeAgentName(agent)
   const home = path.join(root, "home")
   const cwd = path.join(root, "work")
   const cli = path.dirname(tokenFile(home))
@@ -95,14 +149,20 @@ export async function setupWorkspace(root, env, mcp, toolNames) {
       deny: bridge ? DENY_LOCAL : [...DENY_LOCAL, "mcp(*)"],
     },
   })
-  // The default agent also offers AGY's own tools; the hook denies every call
-  // but the client's, including those no permission covers, such as subagents
-  // and questions to the terminal user.
-  await writeDefaultAgentFiles(cwd, {
-    instructions: bridge ? BRIDGE_INSTRUCTIONS : TEXT_INSTRUCTIONS,
-    allowed: toolNames.map(bridgeModelName),
-    geminiDir,
-  })
+  const instructions = bridge ? BRIDGE_INSTRUCTIONS : TEXT_INSTRUCTIONS
+  if (agentName) {
+    await writeCustomAgentFiles(cwd, { name: agentName, instructions, bridge })
+  } else {
+    // Fallback mode on agy's default agent: agy also offers its own tools, so
+    // the hook denies every call but the client's, including those no permission
+    // covers, such as subagents and questions to the terminal user.
+    await fs.rm(path.join(cwd, ".agents", "agents"), { force: true, recursive: true })
+    await writeDefaultAgentFiles(cwd, {
+      instructions,
+      allowed: toolNames.map(bridgeModelName),
+      geminiDir,
+    })
+  }
   if (bridge) {
     // Use the same stdio configuration written by `agy mcp add` in the private HOME.
     await fs.mkdir(config, { recursive: true, mode: 0o700 })
@@ -153,14 +213,15 @@ export class TuiWorkspace {
     this.#resume = resume
   }
 
-  async prepare(env, mcp, toolNames) {
+  async prepare(env, mcp, toolNames, agent = CUSTOM_AGENT) {
+    const agentName = normalizeAgentName(agent)
     if (this.#resume) this.root = this.#resume.directory
     else {
       sweep().catch(() => {})
       this.root = await fs.mkdtemp(path.join(os.tmpdir(), ROOT_PREFIX))
       await fs.writeFile(path.join(this.root, OWNER_FILE), JSON.stringify(OWNER), { mode: 0o600 })
     }
-    return setupWorkspace(this.root, env, mcp, toolNames)
+    return setupWorkspace(this.root, env, mcp, toolNames, agentName)
   }
 
   async prepareLaunch() {
