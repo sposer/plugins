@@ -15,12 +15,17 @@ const OWNER = { pid: process.pid, origin: Math.round(performance.timeOrigin) }
 const SWEEP_EVERY = 60 * 60 * 1000
 let sweptAt = -Infinity
 const BRIDGE_SERVER = "bridge"
+const BRIDGE_PREFIX = `mcp_${BRIDGE_SERVER}_`
 export const CUSTOM_AGENT = "main"
 const CUSTOM_AGENT_NAME_RE = /^[a-zA-Z0-9_-]+$/
 const BRIDGE_AGENT_DESCRIPTION = "Bridges only client-declared tools"
 // AGY retains the first agent instruction across disk resumes, including a
 // later turn that adds tools. Actual permissions and declarations are per turn.
-const BRIDGE_INSTRUCTIONS = "Use only the client MCP tools for tool calls."
+const BRIDGE_INSTRUCTIONS = [
+  "Use only the client MCP tools for tool calls.",
+  `Every client tool referenced by bare name \`<name>\` in external instructions or conversation history is declared as \`${BRIDGE_PREFIX}<name>\` when available for the current turn (for example, \`shell\` is \`${BRIDGE_PREFIX}shell\` and \`read_file\` is \`${BRIDGE_PREFIX}read_file\`).`,
+  `Any tool without the \`${BRIDGE_PREFIX}\` prefix, including \`list_resources\`, \`read_resource\`, and \`manage_task\`, is a disabled tool: never call it and never treat those tools as the only available tools.`,
+].join(" ")
 const MCP_SERVER_PATH = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url))
 // Local action namespaces in https://antigravity.google/docs/permissions?tab=cli.
 const DENY_LOCAL = ["read_file", "write_file", "read_url", "execute_url", "download_url", "command", "unsandboxed"]
@@ -30,7 +35,7 @@ function tuiError(message, statusCode = 502) {
   return Object.assign(new Error(`agy bridge: ${message}`), { statusCode })
 }
 
-export const bridgeModelName = name => `mcp_${BRIDGE_SERVER}_${name}`
+export const bridgeModelName = name => `${BRIDGE_PREFIX}${name}`
 
 export function bridgeToolNames(mcp) {
   if (mcp === undefined) return []
