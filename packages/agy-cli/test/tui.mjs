@@ -103,7 +103,9 @@ test("a default-agent fallback turn writes AGENTS.md, skill exclusions, and a Pr
   const fBridge = await fixture(t, "success")
   assert.equal((await fBridge.run({ agent: null, mcp: { tools: [{ name: "echo" }], port: 1, token: "fixture" } })).text, "verified reply")
   const bridgeObserved = await cleaned(fBridge)
-  assert.deepEqual(bridgeObserved.argv, ["--model", "chosen-model", "--log-file", "/dev/null", "--effort", "medium"])
+  assert.deepEqual(bridgeObserved.argv.slice(0, 3), ["--model", "chosen-model", "--log-file"])
+  assert.equal(bridgeObserved.argv[3], path.join(path.dirname(bridgeObserved.cwd), "launch", "agy.log"))
+  assert.deepEqual(bridgeObserved.argv.slice(4), ["--effort", "medium"])
   assert.equal(bridgeObserved.agent, null)
   assert.deepEqual(bridgeObserved.hook, { run_command: "deny", invoke_subagent: "deny", mcp_bridge_echo: "allow" })
 })
@@ -574,6 +576,25 @@ test("Transcript rejects missing kept files, ambiguous conversations, truncated 
     return true
   })
 
+  // INVALID unknown tool row for a declared client tool fails as tools_not_loaded;
+  // an undeclared tool remains a generic 502 transcript failure.
+  await fs.writeFile(fileA, [
+    row("USER_INPUT", "DONE", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\nhi\n</USER_REQUEST>" }),
+    row("PLANNER_RESPONSE", "DONE", { source: "MODEL", step_index: 1, tool_calls: [{ name: "mcp_bridge_echo" }] }),
+    row("GENERIC", "INVALID", { source: "MODEL", step_index: 2, error: 'unknown tool: "mcp_bridge_echo"' }),
+  ].join("\n") + "\n")
+  await assert.rejects(new Transcript(brain, "hi", new Set(["mcp_bridge_echo"])).read(), err => {
+    assert.equal(err.statusCode, 502)
+    assert.equal(err.code, "tools_not_loaded")
+    assert.deepEqual(err.nativeError, { source: "transcript", type: "GENERIC", status: "INVALID", message: 'unknown tool: "mcp_bridge_echo"' })
+    return true
+  })
+  await assert.rejects(new Transcript(brain, "hi", new Set(["mcp_bridge_other"])).read(), err => {
+    assert.equal(err.statusCode, 502)
+    assert.equal(err.code, undefined)
+    return true
+  })
+
   // Multiple conversation UUID directories under brain are rejected.
   await fs.mkdir(path.join(brain, idB), { recursive: true })
   await assert.rejects(new Transcript(brain, "hi", new Set()).read(), { statusCode: 502 })
@@ -608,6 +629,11 @@ test("PTY error banners and launch commands parse status, Error ID and quoted ar
     customCmd,
     "printf '%s' \"$$\" > '/tmp/a'\\''b/pty.pid' && exec '/tmp/it'\\''s agy' '--model' 'gemini-3-pro' '--log-file' '/dev/null' '--conversation' 'conv-1' '--agent' 'main' '--effort' 'high'",
   )
+  const loggedCmd = launchCommand("/tmp/it's agy", "gemini-3-pro", "high", "/tmp/a'b/pty.pid", "conv-1", "main", "/tmp/a'b/agy.log")
+  assert.equal(
+    loggedCmd,
+    "printf '%s' \"$$\" > '/tmp/a'\\''b/pty.pid' && exec '/tmp/it'\\''s agy' '--model' 'gemini-3-pro' '--log-file' '/tmp/a'\\''b/agy.log' '--conversation' 'conv-1' '--agent' 'main' '--effort' 'high'",
+  )
 })
 
 test("TuiWorkspace validates MCP tools, isolates credentials and settings, and manages kept cleanup", async t => {
@@ -630,7 +656,8 @@ test("TuiWorkspace validates MCP tools, isolates credentials and settings, and m
     ANTIGRAVITY_GEMINI_DIR: "/override",
     AGY_CLI_INTERACTIVE_HEADLESS: "1",
   }, mcp, ["echo"])
-  const { scratch } = await workspace.prepareLaunch()
+  const { scratch, logFile } = await workspace.prepareLaunch()
+  assert.equal(logFile, path.join(scratch, "agy.log"))
   const home = local.env.HOME
   const cli = path.dirname(tokenFile(home))
   assert.notEqual(home, selected)

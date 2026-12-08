@@ -291,6 +291,7 @@ export class TuiTurn {
               resetToolsListed: () => this.resetToolsListed(),
               toolsListedAt: () => this.toolsListedAt,
               watchToolsListed: fn => { this.onToolsListed = fn },
+              experimentsReady: () => { this.phases.experiments_ms ??= Date.now() - this.startedAt },
             } : {}),
           },
         })
@@ -301,6 +302,7 @@ export class TuiTurn {
           continued &&
           options.keep &&
           !error.partialSubmission &&
+          error.code !== "tools_not_loaded" &&
           (!this.hasInputSteps || this.phases.submitted_ms !== undefined),
         )
         let pendingClose = null
@@ -368,7 +370,8 @@ export class TuiTurn {
     this.pending = null
     this.unwatchSignal?.()
     const reason = this.reason ?? (error ? "failed" : "completed")
-    logBridgeEvent("turn_end", { turn: this.id, reason, status, ...(error?.phase ? { phase: error.phase } : {}),
+    logBridgeEvent("turn_end", { turn: this.id, reason, status, ...(error?.code ? { code: error.code } : {}),
+      ...(error?.phase ? { phase: error.phase } : {}),
       ms: Date.now() - this.startedAt, calls: this.calls, steps: this.usage.steps, ...this.phases,
       ...(error?.detail ? { pty: error.detail } : {}), ...(error?.transcript ? { transcript: error.transcript } : {}),
       ...(this.retained ? { retained: true } : {}),

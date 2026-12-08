@@ -5,6 +5,9 @@ import { StringDecoder } from "node:string_decoder"
 const MAX_TRANSCRIPT = 32 * 1024 * 1024
 // How AGY 1.5.20 records a call that the session's hook (tool-gate.mjs) denied.
 const HOOK_DENIED = "tool call denied by pre-tool hook: "
+// How AGY 1.5.25 records a call of a declared client tool when the live
+// executor ran without registering MCP tools.
+const UNKNOWN_TOOL = /^unknown tool:\s*"([^"]+)"(?:$|[:\s])/
 
 function tuiError(message, statusCode = 502) {
   return Object.assign(new Error(`agy bridge: ${message}`), { statusCode })
@@ -19,6 +22,16 @@ function rowFailure(row) {
     source: "transcript", type: row.type, status: row.status,
     ...(typeof row.error === "string" ? { message: row.error.slice(0, 8192) } : {}),
   } })
+}
+
+function unknownClientTool(row, name) {
+  return Object.assign(tuiError(`the native TUI did not register the client tool "${name}"`, 502), {
+    code: "tools_not_loaded",
+    nativeError: {
+      source: "transcript", type: row.type, status: row.status,
+      message: row.error.slice(0, 8192),
+    },
+  })
 }
 
 export const transcriptFile = (brain, id) =>
@@ -238,6 +251,10 @@ export class Transcript {
         this.#clientToolSteps.delete(row.step_index)
         return
       }
+    }
+    if (row.type === "GENERIC" && row.status === "INVALID" && typeof row.error === "string") {
+      const unknown = UNKNOWN_TOOL.exec(row.error)?.[1]
+      if (unknown && this.#allowedToolCalls.has(unknown)) throw unknownClientTool(row, unknown)
     }
     if (isFailureRow(row)) throw rowFailure(row)
     const planner = row.type === "PLANNER_RESPONSE" && row.source === "MODEL" && row.status === "DONE"

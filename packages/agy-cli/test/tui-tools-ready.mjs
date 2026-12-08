@@ -96,6 +96,7 @@ async function createToolsReadyStack(t, { env: extraEnv = {}, onSpawn } = {}) {
   let clockOffset = 0
   let frozenAt = null
   let delayHook = null
+  let logOpenHook = null
   const fakePerf = {
     timeOrigin: performance.timeOrigin,
     now: () => (frozenAt !== null ? frozenAt : performance.now() + clockOffset),
@@ -171,6 +172,8 @@ async function createToolsReadyStack(t, { env: extraEnv = {}, onSpawn } = {}) {
     pasteBuf = ""
     pasted = []
     pastedAt = []
+    logSizeAtPaste = []
+    onPaste = null
     transcriptFile = null
     readyEmittedAt = null
 
@@ -181,6 +184,7 @@ async function createToolsReadyStack(t, { env: extraEnv = {}, onSpawn } = {}) {
       this.pidFile = pidFile
       this.argv = argv
       this.env = childEnv
+      this.logFile = argv.includes("--log-file") ? argv[argv.indexOf("--log-file") + 1] : null
       this.resumedId = argv.includes("--conversation") ? argv[argv.indexOf("--conversation") + 1] : null
       this.transcriptId = this.resumedId ?? `00000000-0000-4000-8000-${String(pid).padStart(12, "0")}`
       liveProcs.set(pid, this)
@@ -198,6 +202,11 @@ async function createToolsReadyStack(t, { env: extraEnv = {}, onSpawn } = {}) {
       setImmediate(() => {
         if (!this.closed) onSpawn?.(this)
       })
+    }
+
+    appendLog(line) {
+      if (!this.logFile || this.logFile === "/dev/null") return
+      fsSync.appendFileSync(this.logFile, `${line}\n`)
     }
 
     async readMcpToken() {
@@ -244,7 +253,12 @@ async function createToolsReadyStack(t, { env: extraEnv = {}, onSpawn } = {}) {
           this.pasteBuf = ""
           this.pasted.push(pasted)
           this.pastedAt.push(fakePerf.now())
-          this.completeTurn(pasted)
+          const size = this.logFile && this.logFile !== "/dev/null" && fsSync.existsSync(this.logFile)
+            ? fsSync.statSync(this.logFile).size
+            : null
+          this.logSizeAtPaste.push(size)
+          if (this.onPaste) this.onPaste(pasted)
+          else this.completeTurn(pasted)
           s = s.slice(end + 6)
         }
       }
@@ -334,6 +348,14 @@ async function createToolsReadyStack(t, { env: extraEnv = {}, onSpawn } = {}) {
     "node:timers/promises": {
       setTimeout: trackedDelay,
     },
+    "node:fs/promises": {
+      async open(filePath, ...rest) {
+        if (logOpenHook && typeof filePath === "string" && path.basename(filePath) === "agy.log") {
+          await logOpenHook(filePath)
+        }
+        return fs.open(filePath, ...rest)
+      },
+    },
     "node:os": { homedir: () => home, tmpdir: () => tmp },
     "node:net": {
       createServer(handler) {
@@ -402,6 +424,7 @@ async function createToolsReadyStack(t, { env: extraEnv = {}, onSpawn } = {}) {
       else clockOffset += ms
     },
     setDelayHook(fn) { delayHook = fn },
+    setLogOpenHook(fn) { logOpenHook = fn },
     now: () => fakePerf.now(),
     post(body) {
       return loaded.fetch("agy://local/v1/messages", {
@@ -635,4 +658,354 @@ test("TuiTurn caches fitted tool list, marks toolsListedAt on control list flush
   const noTools = await kit.request({ ...baseBody({ tools: [] }), stream: false })
   assert.equal(noTools.status, 200)
   assert.equal(seen[1].hadHooks, false)
+})
+
+test("cold launch with tools waits for post-login experiment refresh plus settle, truncates startup log before paste and on hot idle, and keeps /dev/null without tools", async t => {
+  let refreshedAt = null
+  let pastedWhileRefreshing = null
+  let mode = "refresh"
+  const stack = await createToolsReadyStack(t, {
+    onSpawn(proc) {
+      if (mode === "refresh") {
+        proc.onPaste = pasted => {
+          proc.appendLog(`HandleUserInput called with text: ${JSON.stringify(pasted)}`)
+          proc.completeTurn(pasted)
+        }
+        proc.appendLog("E1208 16:00:00.000000 1 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.")
+        setImmediate(() => {
+          void proc.listTools().then(() => {
+            proc.emitReady()
+            setTimeout(() => {
+              proc.appendLog("I1208 16:00:01.000000 2 experiment_manager.go:66] Starting experiment refresh after login")
+              setTimeout(() => {
+                pastedWhileRefreshing = proc.pasted.length
+                refreshedAt = stack.now()
+                proc.appendLog("I1208 16:00:02.000000 2 experiment_manager.go:70] Experiments refreshed after login")
+              }, 100)
+            }, 60)
+          })
+        })
+      } else {
+        setImmediate(() => proc.emitReady())
+      }
+    },
+  })
+
+  const resTools = await stack.post(baseBody({ messages: [{ role: "user", content: "Wait for experiments" }] }))
+  assert.equal(resTools.status, 200)
+  const procTools = stack.spawns[0]
+  assert.ok(procTools.logFile && procTools.logFile !== "/dev/null" && procTools.logFile.endsWith("agy.log"))
+  assert.equal(pastedWhileRefreshing, 0, "prompt must not be pasted before Experiments refreshed after login")
+  assert.ok(refreshedAt !== null)
+  assert.ok(procTools.pastedAt[0] - refreshedAt >= 200, "prompt must wait for 200ms settle after experiment refresh")
+  assert.equal(procTools.logSizeAtPaste[0], 0, "startup log must be truncated before pasting the prompt")
+  assert.equal(fsSync.statSync(procTools.logFile).size, 0, "startup log must be truncated back to 0 on hot idle")
+
+  mode = "no_tools"
+  const resNoTools = await stack.post(baseBody({ tools: [], messages: [{ role: "user", content: "Plain text" }] }))
+  assert.equal(resNoTools.status, 200)
+  assert.equal(stack.spawns[1].logFile, "/dev/null")
+})
+
+test("experiment refresh timeout/failure and runtime unknown client tool fail 502 tools_not_loaded without pasting, retaining, or auto-replaying", async t => {
+  let mode = "refresh_fail"
+  let stack
+  stack = await createToolsReadyStack(t, {
+    env: { AGY_BRIDGE_TOOL_LIST_WAIT_MS: "220" },
+    onSpawn(proc) {
+      if (mode === "refresh_fail") {
+        proc.appendLog("E1208 16:00:00.000000 1 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.")
+        setImmediate(() => {
+          void proc.listTools().then(() => {
+            proc.emitReady()
+            proc.appendLog("I1208 16:00:01.000000 2 experiment_manager.go:66] Starting experiment refresh after login")
+            proc.appendLog("E1208 16:00:01.100000 2 experiment_manager.go:68] Failed to refresh experiments: rpc unavailable")
+          })
+        })
+      } else if (mode === "late_refresh") {
+        proc.appendLog("E1208 16:00:00.000000 1 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.")
+        setImmediate(() => {
+          void proc.listTools().then(() => {
+            proc.emitReady()
+            setTimeout(() => {
+              stack.advanceClock(300)
+              proc.appendLog("I1208 16:00:02.000000 2 experiment_manager.go:70] Experiments refreshed after login")
+            }, 60)
+          })
+        })
+      } else if (mode === "unknown_tool") {
+        proc.onPaste = pasted => {
+          fsSync.mkdirSync(path.dirname(proc.transcriptFile), { recursive: true })
+          const rows = [
+            { type: "USER_INPUT", status: "DONE", source: "USER_EXPLICIT", content: `<USER_REQUEST>\n${pasted}\n</USER_REQUEST>` },
+            { type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL", step_index: 1, tool_calls: [{ name: "mcp_bridge_read_file" }] },
+            { type: "GENERIC", status: "INVALID", source: "MODEL", step_index: 2, error: 'unknown tool: "mcp_bridge_read_file"' },
+          ]
+          fsSync.appendFileSync(proc.transcriptFile, rows.map(r => JSON.stringify(r)).join("\n") + "\n")
+        }
+        setImmediate(() => {
+          void proc.listTools().then(() => {
+            stack.advanceClock(250)
+            proc.emitReady()
+          })
+        })
+      } else if (mode === "seed") {
+        setImmediate(() => {
+          void proc.listTools().then(() => {
+            stack.advanceClock(250)
+            proc.emitReady()
+          })
+        })
+      }
+    },
+  })
+
+  const resFail = await stack.post(baseBody({ messages: [{ role: "user", content: "Refresh fails" }] }))
+  assert.equal(resFail.status, 502)
+  const bodyFail = await resFail.json()
+  assert.equal(bodyFail.error?.code, "tools_not_loaded")
+  assert.match(bodyFail.error?.message ?? "", /refreshing experiments/)
+  assert.equal(stack.spawns[0].pasted.length, 0)
+
+  mode = "late_refresh"
+  const resLate = await stack.post(baseBody({ messages: [{ role: "user", content: "Late refresh" }] }))
+  assert.equal(resLate.status, 502)
+  const bodyLate = await resLate.json()
+  assert.equal(bodyLate.error?.code, "tools_not_loaded")
+  assert.match(bodyLate.error?.message ?? "", /refreshing experiments/)
+  assert.equal(stack.spawns[1].pasted.length, 0)
+
+  // Runtime unknown tool on an initial turn must fail 502 tools_not_loaded and
+  // must not retain the poisoned conversation for retry.
+  mode = "unknown_tool"
+  const resUnknown = await stack.post(baseBody({ messages: [{ role: "user", content: "Run read_file" }] }))
+  assert.equal(resUnknown.status, 502)
+  const bodyUnknown = await resUnknown.json()
+  assert.equal(bodyUnknown.error?.code, "tools_not_loaded")
+  assert.equal(stack.spawns[2].pasted.length, 1)
+
+  mode = "seed"
+  const resRetry = await stack.post(baseBody({ messages: [{ role: "user", content: "Run read_file" }] }))
+  assert.equal(resRetry.status, 200)
+  assert.equal(stack.spawns[3].resumedId, null, "poisoned unknown-tool turn must not be retained for resume")
+  const seedConvId = stack.spawns[3].transcriptId
+  const seedReply = (await resRetry.json()).content[0].text
+
+  // Cold resume hitting runtime unknown tool must return 502 tools_not_loaded
+  // without auto-replaying a second process and must drop the poisoned session.
+  const spawnsBeforeResume = stack.spawns.length
+  const changedTools = [{ ...SAMPLE_TOOLS[0], description: "Read a file from disk (v2)." }]
+  mode = "unknown_tool"
+  const resResumeUnknown = await stack.post(baseBody({
+    tools: changedTools,
+    messages: [
+      { role: "user", content: "Run read_file" },
+      { role: "assistant", content: seedReply },
+      { role: "user", content: "Follow up" },
+    ],
+  }))
+  assert.equal(resResumeUnknown.status, 502)
+  const bodyResumeUnknown = await resResumeUnknown.json()
+  assert.equal(bodyResumeUnknown.error?.code, "tools_not_loaded")
+  assert.equal(stack.spawns.length, spawnsBeforeResume + 1, "unknown-tool failure on cold resume must not auto-replay")
+  assert.equal(stack.spawns.at(-1).resumedId, seedConvId, "failing unknown-tool turn must have cold-resumed the seed conversation")
+
+  mode = "seed"
+  const resAfterPoisonedResume = await stack.post(baseBody({
+    tools: changedTools,
+    messages: [
+      { role: "user", content: "Run read_file" },
+      { role: "assistant", content: seedReply },
+      { role: "user", content: "Follow up" },
+    ],
+  }))
+  assert.equal(resAfterPoisonedResume.status, 200)
+  assert.equal(stack.spawns.at(-1).resumedId, null, "poisoned cold resume must not be retained")
+})
+
+test("cold-launch readiness enforces toolsDeadline across the first log read, catches refresh starting during settle, and restarts settle on a second tools/list flush", async t => {
+  let mode = "slow_first_log"
+  let refreshedAt = null
+  let pastedBeforePostRefreshSettle = null
+  let secondFlushedAt = null
+  const secondFlushSleeps = []
+  let stack
+  stack = await createToolsReadyStack(t, {
+    env: { AGY_BRIDGE_TOOL_LIST_WAIT_MS: "220" },
+    onSpawn(proc) {
+      if (mode === "slow_first_log") {
+        stack.setLogOpenHook(async () => {
+          stack.setLogOpenHook(null)
+          stack.advanceClock(300)
+          await proc.listTools()
+          proc.appendLog("I1208 16:00:02.000000 2 experiment_manager.go:70] Experiments refreshed after login")
+        })
+        setImmediate(() => proc.emitReady())
+      } else if (mode === "settle_refresh_timeout") {
+        setImmediate(() => {
+          stack.freezeClock()
+          void proc.listTools().then(() => {
+            let settleIntercepted = false
+            stack.setDelayHook((ms, _value, options) => {
+              if (!settleIntercepted && ms === 200) {
+                settleIntercepted = true
+                stack.advanceClock(190)
+                proc.appendLog("I1208 16:00:01.000000 2 experiment_manager.go:66] Starting experiment refresh after login")
+                stack.advanceClock(10)
+                return controllableTick(options)
+              }
+              if (settleIntercepted) {
+                stack.advanceClock(ms)
+                return controllableTick(options)
+              }
+              return null
+            })
+            proc.emitReady()
+          })
+        })
+      } else if (mode === "settle_refresh_complete") {
+        setImmediate(() => {
+          stack.freezeClock()
+          void proc.listTools().then(() => {
+            let stage = 0
+            stack.setDelayHook((ms, _value, options) => {
+              if (stage === 0 && ms === 200) {
+                stage = 1
+                stack.advanceClock(190)
+                proc.appendLog("I1208 16:00:01.000000 2 experiment_manager.go:66] Starting experiment refresh after login")
+                stack.advanceClock(10)
+                return controllableTick(options)
+              }
+              if (stage === 1) {
+                stage = 2
+                stack.advanceClock(10)
+                refreshedAt = stack.now()
+                proc.appendLog("I1208 16:00:01.210000 2 experiment_manager.go:70] Experiments refreshed after login")
+                return controllableTick(options)
+              }
+              if (stage === 2 && ms === 200) {
+                stage = 3
+                pastedBeforePostRefreshSettle = proc.pasted.length
+                stack.advanceClock(200)
+                stack.setDelayHook(null)
+                stack.unfreezeClock()
+                return controllableTick(options)
+              }
+              return null
+            })
+            proc.emitReady()
+          })
+        })
+      } else if (mode === "second_flush_during_settle") {
+        setImmediate(() => {
+          stack.freezeClock()
+          void proc.listTools().then(() => {
+            let stage = 0
+            stack.setDelayHook((ms, _value, options) => {
+              if (stage === 0 && ms === 200) {
+                stage = 1
+                secondFlushSleeps.push({ ms, pasted: proc.pasted.length })
+                stack.advanceClock(190)
+                return new Promise((_resolve, reject) => {
+                  options?.signal?.addEventListener("abort", () => {
+                    reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }))
+                  }, { once: true })
+                  void proc.listTools().then(({ flushedAt }) => {
+                    secondFlushedAt = flushedAt
+                  })
+                })
+              }
+              if (stage === 1) {
+                stage = 2
+                secondFlushSleeps.push({ ms, pasted: proc.pasted.length })
+                stack.advanceClock(ms)
+                stack.setDelayHook(null)
+                stack.unfreezeClock()
+                return controllableTick(options)
+              }
+              return null
+            })
+            proc.emitReady()
+          })
+        })
+      } else if (mode === "late_second_flush_during_settle") {
+        setImmediate(() => {
+          stack.freezeClock()
+          let stage = 0
+          stack.setDelayHook((ms, _value, options) => {
+            if (stage === 0 && ms === 75) {
+              stage = 1
+              stack.advanceClock(100)
+              return new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener("abort", () => {
+                  reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }))
+                }, { once: true })
+                void proc.listTools()
+              })
+            }
+            if (stage === 1 && ms === 200) {
+              stage = 2
+              stack.advanceClock(150)
+              return new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener("abort", () => {
+                  reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }))
+                }, { once: true })
+                void proc.listTools()
+              })
+            }
+            return null
+          })
+          proc.emitReady()
+        })
+      }
+    },
+  })
+
+  const resSlowFirst = await stack.post(baseBody({ messages: [{ role: "user", content: "Slow first log read" }] }))
+  assert.equal(resSlowFirst.status, 502)
+  const bodySlowFirst = await resSlowFirst.json()
+  assert.equal(bodySlowFirst.error?.code, "tools_not_loaded")
+  assert.equal(stack.spawns[0].pasted.length, 0, "signals arriving past toolsDeadline during first log read must not unlock paste")
+
+  mode = "settle_refresh_timeout"
+  const resSettleTimeout = await stack.post(baseBody({ messages: [{ role: "user", content: "Refresh starts in settle and times out" }] }))
+  stack.setDelayHook(null)
+  stack.unfreezeClock()
+  assert.equal(resSettleTimeout.status, 502)
+  const bodySettleTimeout = await resSettleTimeout.json()
+  assert.equal(bodySettleTimeout.error?.code, "tools_not_loaded")
+  assert.match(bodySettleTimeout.error?.message ?? "", /refreshing experiments/)
+  assert.equal(stack.spawns[1].pasted.length, 0, "refresh starting during settle without completion must fail 502 without pasting")
+
+  mode = "settle_refresh_complete"
+  const resSettleComplete = await stack.post(baseBody({ messages: [{ role: "user", content: "Refresh starts in settle and completes" }] }))
+  stack.setDelayHook(null)
+  stack.unfreezeClock()
+  assert.equal(resSettleComplete.status, 200)
+  assert.equal(pastedBeforePostRefreshSettle, 0, "prompt must wait for post-refresh settle after refresh discovered during MCP settle")
+  assert.ok(refreshedAt !== null)
+  assert.ok(stack.spawns[2].pastedAt[0] - refreshedAt >= 200)
+
+  mode = "second_flush_during_settle"
+  const resSecondFlush = await stack.post(baseBody({ messages: [{ role: "user", content: "Second list during settle" }] }))
+  stack.setDelayHook(null)
+  stack.unfreezeClock()
+  assert.equal(resSecondFlush.status, 200)
+  assert.ok(secondFlushedAt !== null)
+  assert.deepEqual(secondFlushSleeps, [
+    { ms: 200, pasted: 0 },
+    { ms: 200, pasted: 0 },
+  ], "second tools/list flush during settle must restart a full 200ms settle window")
+  assert.ok(stack.spawns[3].pastedAt[0] - secondFlushedAt >= 200,
+    `prompt must wait 200ms after second tools/list flush (elapsed=${(stack.spawns[3].pastedAt[0] - secondFlushedAt).toFixed(1)}ms)`)
+
+  mode = "late_second_flush_during_settle"
+  const resLateSecondFlush = await stack.post(baseBody({ messages: [{ role: "user", content: "Late repeat list during settle" }] }))
+  stack.setDelayHook(null)
+  stack.unfreezeClock()
+  assert.equal(resLateSecondFlush.status, 502)
+  const bodyLateSecondFlush = await resLateSecondFlush.json()
+  assert.equal(bodyLateSecondFlush.error?.code, "tools_not_loaded")
+  assert.match(bodyLateSecondFlush.error?.message ?? "", /did not load the request's 1 client tool/)
+  assert.equal(stack.spawns[4].pasted.length, 0, "repeat tools/list flush at or after toolsDeadline must fail 502 without pasting")
 })

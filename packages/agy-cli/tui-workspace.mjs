@@ -306,12 +306,12 @@ export class TuiWorkspace {
   }
 
   async prepareLaunch() {
-    // Files of this launch alone: its PID and staged images.
+    // Files of this launch alone: its PID, startup log and staged images.
     this.scratch = path.join(this.root, "launch")
     await fs.rm(this.scratch, { force: true, recursive: true })
     await fs.mkdir(this.scratch, { mode: 0o700 })
     this.pidFile = path.join(this.scratch, "pty.pid")
-    return { scratch: this.scratch, pidFile: this.pidFile }
+    return { scratch: this.scratch, pidFile: this.pidFile, logFile: path.join(this.scratch, "agy.log") }
   }
 
   async cleanup(kept) {

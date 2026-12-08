@@ -23,12 +23,14 @@ import {
 const READY_TIMEOUT = 30_000
 const SUBMIT_TIMEOUT = 30_000
 // How long a cold launch with client tools waits after PTY readiness for AGY
-// to finish MCP tools/list before failing instead of submitting a toolless turn.
+// to finish MCP tools/list and post-login experiment refresh before failing
+// instead of submitting a toolless turn.
 const TOOL_LIST_TIMEOUT = 20_000
-// AGY 1.5.25 reads, unmarshals, and registers a 96-tool (~51 KB) tools/list
-// response asynchronously after the control socket flushes (~30-40ms observed
-// on Linux; 0-40ms still raced). Measuring from the flush timestamp keeps
-// extra latency at 0ms when tools/list completes before PTY readiness.
+// AGY 1.5.25 finishes registering a 96-tool (~51 KB) tools/list response and
+// opening its post-login experiment gate asynchronously after the corresponding
+// signal (~30-40ms observed for tools/list; 0-40ms still raced). Measuring from
+// the latest readiness timestamp keeps extra latency at 0ms when both finish
+// before PTY readiness.
 const TOOL_LIST_SETTLE_MS = 200
 const INITIAL_PTY_DETAIL = { chars: 0, pasteMode: false, deviceQueries: 0 }
 const liveSessions = new WeakMap()
@@ -145,6 +147,8 @@ export async function runTui(agyPath, {
   const steps = normalizeInputSteps(inputSteps)
   const hasInputSteps = steps.length > 0
   const toolNames = bridgeToolNames(mcp)
+  const waitTools = toolNames.length > 0 && typeof observer.toolsListedAt === "function"
+  let toolsSatisfied = !waitTools
   const allowedToolCalls = new Set(toolNames.map(bridgeModelName))
   const parsedInput = parseTuiInput(prompt, parts)
   const incomingLive = resume?.live ? liveSessions.get(resume.live) : undefined
@@ -197,8 +201,15 @@ export async function runTui(agyPath, {
   const limit = ms => { deadline = performance.now() + ms }
   const expired = () => {
     if (phase === "tools") {
+      const waitingExperiments =
+        toolsSatisfied &&
+        (pty?.needsExperimentsRefresh || (pty?.experimentsRefreshedAt ?? -Infinity) >= deadline)
+      const count = `${toolNames.length} client tool${toolNames.length === 1 ? "" : "s"}`
+      const message = waitingExperiments
+        ? `the native TUI did not finish refreshing experiments to enable the request's ${count}`
+        : `the native TUI did not load the request's ${count}`
       return Object.assign(
-        tuiError(`the native TUI did not load the request's ${toolNames.length} client tool${toolNames.length === 1 ? "" : "s"}`, 502),
+        tuiError(message, 502),
         { code: "tools_not_loaded", detail: pty?.detail() ?? { ...INITIAL_PTY_DETAIL } },
       )
     }
@@ -320,51 +331,96 @@ export async function runTui(agyPath, {
       }
       if (hasInputSteps) await stageInputSteps(local.cwd, steps, agentName)
       check()
-      const waitTools = toolNames.length > 0 && typeof observer.toolsListedAt === "function"
       if (waitTools) {
         observer.resetToolsListed?.()
         observer.watchToolsListed?.(nudge)
       }
+      const logFile = toolNames.length > 0 ? launch.logFile : undefined
+      if (logFile) await fs.writeFile(logFile, "", { mode: 0o600 })
       pty = new TuiPty({
-        agyPath: path.resolve(agyPath), model, effort, agent: agentName, local, pidFile: launch.pidFile, resume: effectiveResume, onWake: abort,
+        agyPath: path.resolve(agyPath), model, effort, agent: agentName, local, pidFile: launch.pidFile, logFile, resume: effectiveResume, onWake: abort,
       })
       if (waitTools) observer.prepareTools?.()
       check()
       while (!pty.ready) await pause(35)
       check()
       pty.stopAnswering()
-      // decision: gate cold-launch pasting on MCP tools/list flush plus a 200ms
-      // settle measured from the flush timestamp (failing 502 tools_not_loaded
-      // on timeout) and warm fitTools after spawning agy; not paste on pty.ready
-      // alone or wait for a follow-up MCP/TUI signal because agy 1.5.25 prints
-      // "? for shortcuts" before MCP loads, emits no post-tools/list MCP or PTY
-      // signal, and still missed 96-tool registration at 0-40ms after socket
-      // flush; revisit when agy exposes a deterministic MCP-ready signal or
-      // blocks TUI readiness on MCP startup.
-      if (waitTools) {
-        if (observer.toolsListedAt() === null) {
-          phase = "tools"
-          limit(Math.min(toolListTimeoutMs, timeoutMs))
-          while (observer.toolsListedAt() === null) {
+      // decision: gate cold-launch pasting on both MCP tools/list flush and
+      // post-login experiment refresh (when the startup log records a pre-auth
+      // ListExperiments failure or refresh start), plus a 200ms settle measured
+      // from the latest readiness timestamp (failing 502 tools_not_loaded on
+      // timeout), and truncate the startup log before paste and on hot idle;
+      // not rely on tools/list alone, use /dev/fd/3 or a FIFO, or unlink the
+      // log file while agy stays alive because agy 1.5.25 leaves customization
+      // kind gates (including MCP) disabled until post-login refreshExperiments
+      // runs Gate.Open, util-linux script does not inherit extra fds, and
+      // unlinking an open log fd across hot reuse would retain prior turns'
+      // logged prompts in an unlinked inode until exit whereas truncating
+      // reclaims blocks immediately; revisit when agy exposes a deterministic
+      // readiness signal or blocks turn dispatch on both MCP and experiment
+      // refresh (docs/decisions/010-gate-cold-launch-on-experiment-refresh.md).
+      if (toolNames.length > 0) {
+        const toolsDeadline = performance.now() + Math.min(toolListTimeoutMs, timeoutMs)
+        const settleLimit = Math.min(Math.max(READY_TIMEOUT, toolListSettleMs + 1000), timeoutMs)
+        let settleDeadline = null
+        let experimentsSatisfied = false
+        const latestReadyAt = () => Math.max(
+          waitTools ? (observer.toolsListedAt() ?? -Infinity) : -Infinity,
+          pty.experimentsRefreshedAt ?? -Infinity,
+        )
+        // Reject a readiness signal recorded at or after toolsDeadline even if
+        // it arrived during the first log read or woke sleep() before check(),
+        // while accepting an on-time signal if the waiter resumed late.
+        const checkReadyAt = () => {
+          if (waitTools) {
+            const listedAt = observer.toolsListedAt()
+            if (listedAt !== null) {
+              if (listedAt >= toolsDeadline) {
+                toolsSatisfied = false
+                phase = "tools"
+                deadline = toolsDeadline
+                throw expired()
+              }
+              toolsSatisfied = true
+            }
+          }
+          if (!experimentsSatisfied && pty.experimentsRefreshedAt !== null) {
+            if (pty.experimentsRefreshedAt >= toolsDeadline) {
+              phase = "tools"
+              deadline = toolsDeadline
+              throw expired()
+            }
+            experimentsSatisfied = true
+            observer.experimentsReady?.()
+          }
+        }
+        const toolsPending = () => !toolsSatisfied || pty.needsExperimentsRefresh
+        for (;;) {
+          if (signal?.aborted || pty.turnFailure || pty.problem) check()
+          await pty.readStartupLog()
+          if (signal?.aborted || pty.turnFailure || pty.problem) check()
+          checkReadyAt()
+          if (toolsPending()) {
+            phase = "tools"
+            deadline = toolsDeadline
+            settleDeadline = null
             check()
             await sleep(75)
+            continue
           }
-          // Reject a flush recorded after the wait deadline even if it woke
-          // sleep() before check(), while accepting an on-time flush if the
-          // waiter resumed late.
-          if (observer.toolsListedAt() >= deadline) throw expired()
-        }
-        phase = "ready"
-        limit(Math.min(Math.max(READY_TIMEOUT, toolListSettleMs + 1000), timeoutMs))
-        for (;;) {
-          const listedAt = observer.toolsListedAt()
-          const remaining = toolListSettleMs - (performance.now() - listedAt)
+          phase = "ready"
+          settleDeadline ??= performance.now() + settleLimit
+          deadline = settleDeadline
+          const settledFrom = latestReadyAt()
+          if (!Number.isFinite(settledFrom)) break
+          const remaining = toolListSettleMs - (performance.now() - settledFrom)
           if (remaining <= 0) break
           check()
           await sleep(remaining)
         }
         check()
         observer.watchToolsListed?.(null)
+        await pty.truncateStartupLog()
       }
     }
 
@@ -402,6 +458,7 @@ export async function runTui(agyPath, {
         if (!keep) return result
         if (hot && pty.alive && !signal?.aborted) {
           if (input.imageCount) await clearStagedClipboard(clipRoot)
+          await pty.truncateStartupLog()
           if (pty.alive && !signal?.aborted) {
             if (activeLive) {
               activeLive.inputs = transcript.inputs
@@ -446,9 +503,11 @@ export async function runTui(agyPath, {
       check()
     }
   } catch (err) {
-    // decision: retain the original native transcript after a submitted turn;
-    // not replay the client history because the recorded native work still exists.
-    if (keep && transcript?.submitted) kept = describe()
+    // decision: retain the original native transcript after a submitted turn,
+    // except when AGY rejected a declared client tool as unknown (tools_not_loaded);
+    // not replay the client history when recorded native work still exists, and
+    // not retain a toolless turn because resuming it replays a poisoned INVALID row.
+    if (keep && transcript?.submitted && err?.code !== "tools_not_loaded") kept = describe()
     const failure = err instanceof Error && Number.isInteger(err.statusCode) ? err : tuiError("could not run or read the native TUI")
     throw Object.assign(failure, {
       phase: failure.phase ?? phase,
