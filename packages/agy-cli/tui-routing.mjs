@@ -194,6 +194,7 @@ export async function tuiResponse(agy, body, selection, init, identity, replayCa
         error.phase === "turn"
       )
       if (error.statusCode === 499 || error.noRetry || error.partialSubmission ||
+          error.code === "tools_not_loaded" ||
           turn.retained || turn.phases.submitted_ms !== undefined || turn.calls > 0 || partialLongInput) {
         throw error
       }

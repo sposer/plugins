@@ -2,6 +2,7 @@ import fsSync from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { configuredTimeout } from "./bridge-util.mjs"
 import { stageInputSteps } from "./input-steps.mjs"
 import { parseTuiInput, prepareTuiInput } from "./tui-input.mjs"
 import { TuiPty } from "./tui-pty.mjs"
@@ -21,6 +22,14 @@ import {
 // These bounds only end a terminal that never gets there.
 const READY_TIMEOUT = 30_000
 const SUBMIT_TIMEOUT = 30_000
+// How long a cold launch with client tools waits after PTY readiness for AGY
+// to finish MCP tools/list before failing instead of submitting a toolless turn.
+const TOOL_LIST_TIMEOUT = 20_000
+// AGY 1.5.25 reads, unmarshals, and registers a 96-tool (~51 KB) tools/list
+// response asynchronously after the control socket flushes (~30-40ms observed
+// on Linux; 0-40ms still raced). Measuring from the flush timestamp keeps
+// extra latency at 0ms when tools/list completes before PTY readiness.
+const TOOL_LIST_SETTLE_MS = 200
 const INITIAL_PTY_DETAIL = { chars: 0, pasteMode: false, deviceQueries: 0 }
 const liveSessions = new WeakMap()
 
@@ -116,7 +125,10 @@ class LiveSession {
 // conversation.live so a compatible hot resume sends the next turn directly.
 // resume takes a kept conversation back and continues it with this turn.
 export async function runTui(agyPath, {
-  prompt, parts, model, effort, agent = CUSTOM_AGENT, signal, timeoutMs = 120_000, env = {}, mcp, observer = {}, keep = false, hot = false, resume, inputSteps,
+  prompt, parts, model, effort, agent = CUSTOM_AGENT, signal, timeoutMs = 120_000,
+  toolListTimeoutMs = configuredTimeout("AGY_BRIDGE_TOOL_LIST_WAIT_MS", TOOL_LIST_TIMEOUT),
+  toolListSettleMs = TOOL_LIST_SETTLE_MS,
+  env = {}, mcp, observer = {}, keep = false, hot = false, resume, inputSteps,
 }) {
   if (signal?.aborted) throw cancelled()
   if (process.platform !== "linux") throw tuiError("TUI mode requires Linux and util-linux script", 503)
@@ -128,6 +140,8 @@ export async function runTui(agyPath, {
   }
   const agentName = agent || null
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw tuiError("invalid TUI timeout", 400)
+  if (!Number.isFinite(toolListTimeoutMs) || toolListTimeoutMs < 0) throw tuiError("invalid TUI tool list timeout", 400)
+  if (!Number.isFinite(toolListSettleMs) || toolListSettleMs < 0) throw tuiError("invalid TUI tool list settle delay", 400)
   const steps = normalizeInputSteps(inputSteps)
   const hasInputSteps = steps.length > 0
   const toolNames = bridgeToolNames(mcp)
@@ -181,11 +195,19 @@ export async function runTui(agyPath, {
   }
   let deadline
   const limit = ms => { deadline = performance.now() + ms }
-  const expired = () => Object.assign(tuiError({
-    ready: "the native TUI did not become ready",
-    submit: "the native TUI did not accept the prompt",
-    turn: "the native TUI turn made no progress",
-  }[phase], 504), phase === "ready" ? { detail: pty?.detail() ?? { ...INITIAL_PTY_DETAIL } } : {})
+  const expired = () => {
+    if (phase === "tools") {
+      return Object.assign(
+        tuiError(`the native TUI did not load the request's ${toolNames.length} client tool${toolNames.length === 1 ? "" : "s"}`, 502),
+        { code: "tools_not_loaded", detail: pty?.detail() ?? { ...INITIAL_PTY_DETAIL } },
+      )
+    }
+    return Object.assign(tuiError({
+      ready: "the native TUI did not become ready",
+      submit: "the native TUI did not accept the prompt",
+      turn: "the native TUI turn made no progress",
+    }[phase], 504), phase === "ready" ? { detail: pty?.detail() ?? { ...INITIAL_PTY_DETAIL } } : {})
+  }
   const check = () => {
     if (signal?.aborted) throw cancelled()
     if (pty?.turnFailure) throw pty.turnFailure
@@ -298,12 +320,52 @@ export async function runTui(agyPath, {
       }
       if (hasInputSteps) await stageInputSteps(local.cwd, steps, agentName)
       check()
+      const waitTools = toolNames.length > 0 && typeof observer.toolsListedAt === "function"
+      if (waitTools) {
+        observer.resetToolsListed?.()
+        observer.watchToolsListed?.(nudge)
+      }
       pty = new TuiPty({
         agyPath: path.resolve(agyPath), model, effort, agent: agentName, local, pidFile: launch.pidFile, resume: effectiveResume, onWake: abort,
       })
+      if (waitTools) observer.prepareTools?.()
+      check()
       while (!pty.ready) await pause(35)
       check()
       pty.stopAnswering()
+      // decision: gate cold-launch pasting on MCP tools/list flush plus a 200ms
+      // settle measured from the flush timestamp (failing 502 tools_not_loaded
+      // on timeout) and warm fitTools after spawning agy; not paste on pty.ready
+      // alone or wait for a follow-up MCP/TUI signal because agy 1.5.25 prints
+      // "? for shortcuts" before MCP loads, emits no post-tools/list MCP or PTY
+      // signal, and still missed 96-tool registration at 0-40ms after socket
+      // flush; revisit when agy exposes a deterministic MCP-ready signal or
+      // blocks TUI readiness on MCP startup.
+      if (waitTools) {
+        if (observer.toolsListedAt() === null) {
+          phase = "tools"
+          limit(Math.min(toolListTimeoutMs, timeoutMs))
+          while (observer.toolsListedAt() === null) {
+            check()
+            await sleep(75)
+          }
+          // Reject a flush recorded after the wait deadline even if it woke
+          // sleep() before check(), while accepting an on-time flush if the
+          // waiter resumed late.
+          if (observer.toolsListedAt() >= deadline) throw expired()
+        }
+        phase = "ready"
+        limit(Math.min(Math.max(READY_TIMEOUT, toolListSettleMs + 1000), timeoutMs))
+        for (;;) {
+          const listedAt = observer.toolsListedAt()
+          const remaining = toolListSettleMs - (performance.now() - listedAt)
+          if (remaining <= 0) break
+          check()
+          await sleep(remaining)
+        }
+        check()
+        observer.watchToolsListed?.(null)
+      }
     }
 
     const text = input.expectedPrompt
@@ -395,6 +457,7 @@ export async function runTui(agyPath, {
       nativeError: err?.nativeError ?? String(err?.message ?? err).slice(0, 8192),
     })
   } finally {
+    observer.watchToolsListed?.(null)
     observer.submissionCheck?.(null)
     nudge()
     signal?.removeEventListener("abort", abort)

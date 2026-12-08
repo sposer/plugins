@@ -506,6 +506,25 @@ test("full stack reuses PID across compatible turns, invalidates on tool/env/cre
   const createdDirs = new Set()
   const exitListeners = []
   let customAgentEnabled = true
+  let controlHandler = null
+  let listCount = 0
+
+  function sendControlList(token) {
+    if (!controlHandler) return
+    const socket = new EventEmitter()
+    socket.writable = true
+    socket.setEncoding = () => socket
+    socket.end = (_data, callback) => {
+      if (!socket.writable) return
+      socket.writable = false
+      listCount++
+      if (typeof callback === "function") setImmediate(callback)
+      setImmediate(() => socket.emit("close"))
+    }
+    socket.destroy = () => socket.end()
+    controlHandler(socket)
+    socket.emit("data", JSON.stringify({ token, kind: "list" }) + "\n")
+  }
 
   function parseScript(command) {
     const m = command.match(/>\s*'((?:[^']|'\\'')*)'\s*&&\s*exec\s+(.*)$/)
@@ -553,7 +572,14 @@ test("full stack reuses PID across compatible turns, invalidates on tool/env/cre
       })
 
       setImmediate(() => {
-        if (!this.closed) this.stdout.write("\x1b[?2004h\x1b[90m? for shortcuts\x1b[m\r\n")
+        if (this.closed) return
+        const mcpPath = path.join(childEnv.HOME, ".gemini", "config", "mcp_config.json")
+        if (fsSync.existsSync(mcpPath)) {
+          const cfg = JSON.parse(fsSync.readFileSync(mcpPath, "utf8"))
+          const token = cfg?.mcpServers?.bridge?.env?.AGY_BRIDGE_TOKEN
+          if (token) sendControlList(token)
+        }
+        this.stdout.write("\x1b[?2004h\x1b[90m? for shortcuts\x1b[m\r\n")
       })
     }
 
@@ -655,7 +681,8 @@ test("full stack reuses PID across compatible turns, invalidates on tool/env/cre
     "node:fs/promises": fsPromisesOverride,
     "node:os": { homedir: () => env.HOME, tmpdir: () => tmp },
     "node:net": {
-      createServer() {
+      createServer(handler) {
+        controlHandler = handler
         return {
           once() { return this },
           listen(_port, _host, ready) { setImmediate(ready); return this },
@@ -712,6 +739,7 @@ test("full stack reuses PID across compatible turns, invalidates on tool/env/cre
   const b1 = baseBody({ messages: [{ role: "user", content: "Turn one" }] })
   const m1 = await (await post(b1)).json()
   assert.equal(spawns.length, 1)
+  assert.equal(listCount, 1, "cold launch must wait for and serve MCP tools/list")
   const pid1 = spawns[0].agyPid
   const mcpConfig1 = JSON.parse(await fs.readFile(path.join(spawns[0].env.HOME, ".gemini", "config", "mcp_config.json"), "utf8"))
   const token1 = mcpConfig1.mcpServers.bridge.env.AGY_BRIDGE_TOKEN
@@ -719,12 +747,14 @@ test("full stack reuses PID across compatible turns, invalidates on tool/env/cre
   const b2 = after(b1, m1, "Turn two")
   const m2 = await (await post(b2)).json()
   assert.equal(spawns.length, 1, "compatible follow-up must reuse the same live PID")
+  assert.equal(listCount, 1, "hot reuse must not require a second MCP tools/list")
   assert.equal(m2.content[0].text, `pid:${pid1}:turn:2`)
 
   // 2) Changed tool description invalidates live and cold-resumes with a new PID.
   const b3 = { ...after(b2, m2, "Turn three"), tools: [{ ...b1.tools[0], description: "Changed description." }] }
   const m3 = await (await post(b3)).json()
   assert.equal(spawns.length, 2)
+  assert.equal(listCount, 2, "cold resume with tools must wait for a fresh MCP tools/list")
   assert.equal(spawns[0].closed, true)
   const pid2 = spawns[1].agyPid
   assert.notEqual(pid2, pid1)

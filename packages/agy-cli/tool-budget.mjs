@@ -12,8 +12,7 @@
 // server prefix agy adds to each name and its own serialization.
 export const TOOL_TOKEN_BUDGET = 18000
 
-const enc = new TextEncoder()
-const bytes = (s) => enc.encode(s).length
+const bytes = (s) => Buffer.byteLength(s, "utf8")
 export const agyTokens = (s) => Math.ceil(bytes(s) / 3)
 
 const tokensOf = (tools) => tools.reduce((n, tool) => n + agyTokens(JSON.stringify(tool)), 0)
@@ -103,14 +102,17 @@ function cutPlain(text, max, stripExamples = true) {
   if (bare && bytes(bare) <= max) return bare
   const room = max - bytes("…")
   if (room < 4) return null
-  let out = ""
+  const src = bare || text
+  let end = 0
   let used = 0
-  for (const ch of bare || text) {
-    const b = bytes(ch)
+  for (const ch of src) {
+    const cp = ch.codePointAt(0)
+    const b = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4
     if (used + b > room) break
-    out += ch
+    end += ch.length
     used += b
   }
+  let out = src.slice(0, end)
   const stop = Math.max(...[". ", "; ", "。", "；"].map((p) => out.lastIndexOf(p)))
   if (stop > out.length / 2) out = out.slice(0, stop + 1)
   return out.trimEnd() + "…"

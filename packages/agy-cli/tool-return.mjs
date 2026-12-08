@@ -93,7 +93,12 @@ function handleControlConnection(socket) {
     }
     try {
       if (message.kind === "list") {
-        socket.end(JSON.stringify({ result: { tools: proc.listTools() } }) + "\n")
+        let failed = false
+        socket.once("error", () => { failed = true })
+        const payload = JSON.stringify({ result: { tools: proc.listTools() } }) + "\n"
+        socket.end(payload, () => {
+          if (!failed) proc.markToolsListed?.()
+        })
         return
       }
       if (message.kind === "call") {

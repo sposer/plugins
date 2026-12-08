@@ -93,9 +93,10 @@ class ControlSocket extends EventEmitter {
 
   setEncoding() { return this }
 
-  end(data) {
+  end(data, callback) {
     if (!this.writable) return
     this.writable = false
+    if (typeof callback === "function") callback()
     this.resolveReply(data ? JSON.parse(data) : null)
     setImmediate(() => this.emit("close"))
   }

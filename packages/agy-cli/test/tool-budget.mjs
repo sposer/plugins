@@ -143,6 +143,13 @@ test("cut stops on a whole character, within the bytes, and drops the examples f
   assert.equal(cut("Reads a file. Examples: read('a'), read('b')", 20), "Reads a file.")
   assert.equal(cut("short", 100), "short")
   assert.equal(cut("anything longer", 3), null)
+  const emoji = "😀".repeat(10)
+  for (const max of [7, 8, 9, 10, 11, 12]) {
+    const out = cut(emoji, max)
+    assert.ok(new TextEncoder().encode(out).length <= max, `emoji ${max}: ${out}`)
+    assert.ok(out.isWellFormed(), `emoji ${max} must not split a surrogate pair`)
+    assert.ok(out.endsWith("…"))
+  }
 })
 
 test("cut preserves trailing schema-constraint hints ahead of prose and Examples", () => {

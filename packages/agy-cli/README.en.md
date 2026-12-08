@@ -193,7 +193,11 @@ extract the text another way.
 - The turn timeout bounds how long a native turn may go without a new
   transcript entry. Time spent waiting for a client tool result does not count;
   each tool result has its own wait limit. agy has at most 30 seconds each to
-  start and to accept the prompt. A timeout returns HTTP 504.
+  start and to accept the prompt (HTTP 504 on timeout). A cold launch with
+  client tools also waits for agy to load the MCP tool catalog (20 seconds by
+  default, configurable via `AGY_BRIDGE_TOOL_LIST_WAIT_MS`) before submitting
+  the prompt, returning HTTP 502 (`tools_not_loaded`) instead of running a
+  toolless turn.
 - Magpie has a separate **Concurrency** field on its Providers page. It
   defaults to 16 and accepts 0 to 1000, where 0 means no limit on Magpie's side.
   The plugin returns HTTP 503 when all its slots are busy. Raising the
@@ -207,6 +211,7 @@ extract the text another way.
 | `AGY_BRIDGE_MAX_PROCS` | 16 | Shared maximum of active generation turns and idle live native processes |
 | `AGY_BRIDGE_TURN_TIMEOUT_MS` | 300000 | Longest time in milliseconds a native turn may go without a new transcript entry, excluding waits for tool results |
 | `AGY_BRIDGE_TOOL_TIMEOUT_MS` | 1800000 | Longest time in milliseconds a native turn waits for one client tool result |
+| `AGY_BRIDGE_TOOL_LIST_WAIT_MS` | 20000 | Longest time in milliseconds a cold launch with client tools waits for agy to finish MCP `tools/list` |
 | `AGY_BRIDGE_MAX_CONVERSATIONS` | 256 | Shared retention limit for completed and completely recorded failed conversations. Each starts at about 1.3 MB on disk and grows with history; `0` disables cross-request resumption and live terminal reuse |
 | `AGY_BRIDGE_THINKING` | on | Set to `0` to omit `thinking` blocks; to disable for one request, send `thinking: { "type": "disabled" }` |
 | `AGY_BRIDGE_EFFORT` | unset | Force a thinking level: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |

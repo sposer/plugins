@@ -118,6 +118,9 @@ export class TuiTurn {
     this.submissionCheckSeen = false
     this.gateToolsUntilSubmitted = false
     this.hasInputSteps = false
+    this.fittedTools = null
+    this.toolsListedAt = null
+    this.onToolsListed = null
   }
 
   // Ends the native turn once; the first reason is the one reported.
@@ -128,7 +131,19 @@ export class TuiTurn {
   }
 
   listTools() {
-    return fitTools(this.tools.map(tool => ({ ...tool, _meta: { "antigravity/alwaysLoad": true } })))
+    this.fittedTools ??= fitTools(this.tools.map(tool => ({ ...tool, _meta: { "antigravity/alwaysLoad": true } })))
+    return this.fittedTools
+  }
+
+  resetToolsListed() {
+    this.toolsListedAt = null
+  }
+
+  markToolsListed() {
+    if (this.abort.signal.aborted || this.ended) return
+    this.toolsListedAt = performance.now()
+    this.phases.tools_ms ??= Date.now() - this.startedAt
+    this.onToolsListed?.()
   }
 
   async acceptMcpCall({ name, arguments: input }, socket) {
@@ -271,6 +286,12 @@ export class TuiTurn {
               if (check) this.submissionCheckSeen = true
               this.checkSubmitted = check
             },
+            ...(mcp ? {
+              prepareTools: () => { this.listTools() },
+              resetToolsListed: () => this.resetToolsListed(),
+              toolsListedAt: () => this.toolsListedAt,
+              watchToolsListed: fn => { this.onToolsListed = fn },
+            } : {}),
           },
         })
         event = { result }
@@ -294,6 +315,7 @@ export class TuiTurn {
         else if (continued) dropConversation(continued, pendingClose)
         event = { error: this.endError(error) }
       } finally {
+        this.onToolsListed = null
         unregisterControlSession(this.token)
         clearTimeout(this.toolTimer)
         for (const socket of this.sockets) socket.destroy()

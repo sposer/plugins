@@ -63,6 +63,7 @@ await rpc("initialize", {
   clientInfo: { name: "fixture", version: "1" },
 })
 mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n")
+await rpc("tools/list", {})
 
 if (isResume) {
   // 1) Startup old call before PTY ready.
