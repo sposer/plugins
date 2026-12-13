@@ -122,6 +122,7 @@ export class TuiPty {
   #answering = true
   #queryTail = ""
   #screen = ""
+  #onScreen
   #pasted = false
   #active = true
   #onWake
@@ -217,8 +218,15 @@ export class TuiPty {
     return null
   }
 
-  screenText() {
-    return stripAnsi(this.#screen)
+  watchScreen(listener) {
+    // Only output since registration can acknowledge this paste. Reuse the
+    // rolling window so ANSI sequences and messages can span PTY chunks.
+    const start = this.stats.chars
+    this.#onScreen = painted => {
+      const output = painted.slice(start - this.stats.chars)
+      listener(stripAnsi(output), output)
+    }
+    return () => { this.#onScreen = undefined }
   }
 
   detail() {
@@ -332,6 +340,7 @@ export class TuiPty {
     }
     const painted = this.#screen + chunk
     this.#screen = painted.slice(-8192)
+    this.#onScreen?.(painted)
     this.stats.pasteMode ||= this.#screen.includes(PASTE_ON)
     if (!this.ready && this.stats.pasteMode && stripAnsi(this.#screen).includes(READY)) this.ready = true
     for (const { id, message, error } of reportedFailures(painted)) {

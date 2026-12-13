@@ -56,7 +56,7 @@ function parseScriptCommand(command) {
 // Loads the real tui.mjs / tui-pty.mjs / tui-transcript.mjs / tui-workspace.mjs /
 // tui-input.mjs / input-steps.mjs graph in an isolated VM so hot PTY semantics
 // run deterministically on both Windows and Linux without mocking our logic.
-async function createHotHarness(t, onTurn) {
+async function createHotHarness(t, onTurn, onAttach) {
   const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-hot-harness-"))
   const selected = path.join(baseDir, "selected")
   const fakeAgy = path.join(baseDir, "fake-agy")
@@ -147,6 +147,7 @@ async function createHotHarness(t, onTurn) {
     }
 
     #handleClipboardAttach() {
+      if (onAttach) return onAttach(this)
       const clipDir = this.env.AGY_TUI_CLIPBOARD_DIR
       const expectedBin = clipDir ? path.join(path.dirname(clipDir), "clipboard-bin") : ""
       const hasBinInPath = Boolean(expectedBin && (this.env.PATH ?? "").startsWith(`${expectedBin}:`))
@@ -162,7 +163,18 @@ async function createHotHarness(t, onTurn) {
       const data = fsSync.readFileSync(path.join(clipDir, "image")).toString("base64")
       this.attachedImages.push({ mime, data })
       this.attachCount++
-      this.stdout.write(`▸ 📎 ${this.attachCount} media attached (ctrl+o to expand)\r\n`)
+      if (this.attachCount === 1) {
+        this.stdout.write("▸ 📎 1 media attached (clipboard, 71 B, image/png)  (ctrl+o to expand)\r\n")
+      } else if (this.attachCount === 2 || this.attachCount === 10) {
+        // AGY 1.5.30 repaints the suffix when the row changes width.
+        this.stdout.write(`\r\x1b[2A\x1b[5C\x1b[K\x1b[37m${this.attachCount} media att`)
+        setImmediate(() => this.stdout.write("ached  (ctrl+o to expand)\x1b[m\n\n"))
+      } else if (this.attachCount === 11) {
+        this.stdout.write("\x1b[2A\x1b[6C\x1b[37m1\x1b[m\n\n")
+      } else {
+        this.stdout.write("\x1b[2A\x1b[5")
+        setImmediate(() => this.stdout.write(`C\x1b[37m${this.attachCount}\x1b[m\n\n`))
+      }
     }
 
     exitNow(code = 0, signal = null) {
@@ -629,20 +641,41 @@ test("hot reuse supports images from a text-only first turn and across consecuti
   const clipDataDir = path.join(first.conversation.directory, "launch", "clip", "clipboard-data")
   await assert.rejects(fs.stat(path.join(clipDataDir, "image")), { code: "ENOENT" })
 
+  const batch = Array.from({ length: 11 }, (_, i) => i % 2 ? PNG_1X1 : PNG_ALT)
   const third = await h.runTui(h.fakeAgy, {
     parts: [
-      { type: "text", text: "Two images." },
-      { type: "image", mimeType: "image/png", data: PNG_ALT },
-      { type: "image", mimeType: "image/png", data: PNG_1X1 },
+      { type: "text", text: "Eleven images." },
+      ...batch.map(data => ({ type: "image", mimeType: "image/png", data })),
     ],
     model: "chosen-model", env: h.baseEnv, keep: true, hot: true, resume: second.conversation, timeoutMs: 3000,
   })
   assert.equal(h.spawns.length, 1)
-  assert.equal(third.text, "images:2")
-  assert.deepEqual(seenImages.map(list => list.map(item => item.data)), [[], [PNG_1X1], [PNG_ALT, PNG_1X1]])
+  assert.equal(third.text, "images:11")
+  assert.deepEqual(seenImages.map(list => list.map(item => item.data)), [[], [PNG_1X1], batch])
   await assert.rejects(fs.stat(path.join(clipDataDir, "image")), { code: "ENOENT" })
   await third.conversation.live.close()
 })
+
+for (const [reason, statusCode] of [["clipboard rejection", 502], ["exit", 502], ["abort", 499], ["deadline", 504]]) {
+  test(`image paste stops before submitting on ${reason}`, async t => {
+    const controller = new AbortController()
+    const h = await createHotHarness(t, assert.fail, proc => {
+      // An unrelated count must not allow the prompt through.
+      proc.stdout.write("\r11 media attached  (ctrl+o to expand)\n")
+      setImmediate(() => {
+        if (reason === "clipboard rejection") proc.stdout.write("No image or video found in the clipboard\r\n")
+        if (reason === "exit") proc.exitNow(1)
+        if (reason === "abort") controller.abort()
+      })
+    })
+    await assert.rejects(h.runTui(h.fakeAgy, {
+      parts: [{ type: "text", text: "Wait for image." }, { type: "image", mimeType: "image/png", data: PNG_1X1 }],
+      model: "chosen-model", env: h.baseEnv, signal: controller.signal, timeoutMs: reason === "deadline" ? 500 : 3000,
+    }), { statusCode, phase: "submit" })
+    assert.equal(h.spawns[0].turnCount, 0)
+    assert.equal(h.liveProcs.size, 0)
+  })
+}
 
 test("incompatible token, tools, env, identity, selection, or hot:false closes live and falls back to cold resume", async t => {
   const h = await createHotHarness(t, ({ prompt, appendRow }) => {

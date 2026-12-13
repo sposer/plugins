@@ -427,11 +427,11 @@ export async function runTui(agyPath, {
     const text = input.expectedPrompt
     observer.phase?.("ready")
     phase = "submit"
-    // Each image attachment has its own bound inside the paste.
+    // All attachments share the paste deadline and the turn's cancellation path.
     limit(timeoutMs)
     // decision: paste via stdin, not --prompt-interactive because argv exposes
     // gateway prompts to other processes running as the same user.
-    await input.paste(pty.stdin, pause, () => pty.screenText())
+    await input.paste(pty, { check, pause, nudge })
     pty.markPasted()
     limit(Math.min(SUBMIT_TIMEOUT, timeoutMs))
     const transcriptResume = reused

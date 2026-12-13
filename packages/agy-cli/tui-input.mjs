@@ -2,7 +2,6 @@ import fs from "node:fs/promises"
 import path from "node:path"
 
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"])
-const ATTACH_TIMEOUT = 5_000
 
 // AGY 1.5.18 asks the Wayland helper for available types and then reads the
 // chosen type. The helper serves this turn's single staged image, not Wayland.
@@ -76,25 +75,45 @@ async function clipboard(root, env) {
   return { env: local, dir }
 }
 
-async function attach(stdin, pause, getScreen, count) {
-  stdin.write("\x16") // Ctrl+V requests a native media paste, not bracketed text.
-  const deadline = performance.now() + ATTACH_TIMEOUT
-  // The collapsed media section rewrites the complete count even when only
-  // its number changes. User text is pasted later and cannot mimic this line.
-  const rendered = new RegExp(`▸ 📎 ${count} media attached(?: \\([^\\r\\n]*\\))? +\\(ctrl\\+o to expand\\)`)
-  do {
-    await pause(35)
-    const screen = getScreen()
-    if (rendered.test(screen)) return
-    if (screen.includes("No image or video found in the clipboard")) break
-  } while (performance.now() < deadline)
-  throw inputError("the native TUI did not accept an image attachment", 502)
+// decision: reconstruct the confirmed count at its cursor position; not
+// accept bare digits because unrelated UI updates also contain numbers;
+// revisit when AGY moves the collapsed media row relative to the editor.
+function repaintedCount(output, count) {
+  if (count === 1) return false
+  // AGY 1.5.30: two rows up, five columns right, plus any unchanged
+  // leading digits. For 10 -> 11 only the final 1 is printed at offset 6.
+  const previous = String(count - 1)
+  for (const [, column, digits] of output.matchAll(/\x1b\[2A\x1b\[(\d+)C(?:\x1b\[[0-9;]*m)*(\d+)\x1b\[0?m/g)) {
+    const offset = Number(column) - 5
+    if (offset < 0 || offset + digits.length !== previous.length) continue
+    if (previous.slice(0, offset) + digits === String(count)) return true
+  }
+  return false
+}
+
+async function attach(pty, count, { check, pause, nudge }) {
+  const rendered = new RegExp(`(?:^|\\r|▸ 📎 )${count} media attached(?: \\([^\\r\\n]*\\))? +\\(ctrl\\+o to expand\\)`)
+  let accepted
+  check()
+  const unwatch = pty.watchScreen((screen, output) => {
+    if (accepted !== undefined) return
+    if (screen.includes("No image or video found in the clipboard")) accepted = false
+    else if (rendered.test(screen) || repaintedCount(output, count)) accepted = true
+    else return
+    nudge()
+  })
+  try {
+    pty.stdin.write("\x16") // Ctrl+V requests a native media paste, not bracketed text.
+    while (accepted === undefined) await pause(Infinity)
+    check()
+    if (!accepted) throw inputError("the native TUI did not accept an image attachment", 502)
+  } finally {
+    unwatch()
+  }
 }
 
 // Call with an already-private turn root and the environment destined for
 // the PTY. The runner owns text validation, readiness, and cleanup of root.
-// After readiness it calls paste once, with its abort/deadline-aware pause
-// and a getter for the rolling raw PTY output. paste also submits the turn.
 export async function prepareTuiInput(root, { prompt, parts, env }) {
   const { expectedPrompt, images } = parseTuiInput(prompt, parts)
   const clip = images.length ? await clipboard(root, env) : null
@@ -102,15 +121,15 @@ export async function prepareTuiInput(root, { prompt, parts, env }) {
     env: clip?.env ?? env,
     expectedPrompt,
     imageCount: images.length,
-    async paste(stdin, pause, getScreen) {
+    async paste(pty, wait) {
       for (const [i, { data, mimeType }] of images.entries()) {
         await fs.writeFile(path.join(clip.dir, "image"), data, { encoding: "base64", mode: 0o600 })
         await fs.writeFile(path.join(clip.dir, "mime"), `${mimeType}\n`, { mode: 0o600 })
-        await attach(stdin, pause, getScreen, i + 1)
+        await attach(pty, i + 1, wait)
       }
-      stdin.write(`\x1b[200~${expectedPrompt}\x1b[201~`)
-      await pause(35)
-      stdin.write("\r")
+      pty.stdin.write(`\x1b[200~${expectedPrompt}\x1b[201~`)
+      await wait.pause(35)
+      pty.stdin.write("\r")
     },
   }
 }
