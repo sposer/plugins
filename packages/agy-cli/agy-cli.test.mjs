@@ -25,6 +25,7 @@ for (const [name, mocks] of [
   ["default-agent.mjs", false],
   ["tool-budget.mjs", false],
   ["tool-schema.mjs", false],
+  ["tui-progress.mjs", false],
   ["tui-routing.mjs", false],
   ["tui-tools-ready.mjs", false],
   ["tui.mjs", false],

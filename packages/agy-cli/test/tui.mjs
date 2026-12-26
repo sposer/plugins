@@ -271,6 +271,21 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
     const reply = { candidates: [{ content: { parts, role: "model" }, finishReason: "STOP", index: 0 }], modelVersion: model,
     usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5, cachedContentTokenCount: 2, totalTokenCount: 9 } }
     res.writeHead(200, { "Content-Type": "text/event-stream" })
+    if (main && mode === "silent") {
+      res.flushHeaders()
+      await delay(4000)
+      if (res.destroyed) return
+    }
+    if (main && mode === "reasoning") {
+      // One planner spans two silence windows without completing a transcript row.
+      for (let i = 0; i < 14; i++) {
+        if (res.destroyed) return
+        const thought = { text: `step ${i} `, thought: true }
+        const chunk = { candidates: [{ content: { parts: [thought], role: "model" }, index: 0 }], modelVersion: model }
+        res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+        await delay(400)
+      }
+    }
     if (main && mode === "bridge" && parts.some(part => part.functionCall)) {
       // AGY records thoughts preceding a function call when the upstream writes them first.
       const chunk = { candidates: [{ content: { parts: [parts.shift()], role: "model" }, index: 0 }], modelVersion: model }
@@ -295,6 +310,12 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   const modelText = requests.flatMap(body => JSON.parse(body).contents.flatMap(turn => turn.parts.map(part => part.text ?? "")))
   assert.ok(modelText.some(text => text.startsWith(`<USER_REQUEST>\n${nativePrompt}\n</USER_REQUEST>`)))
   assert.ok(modelText.every(text => !text.includes("do-not-read-private-reference")))
+  mode = "reasoning"
+  const long = await run(prompt, { timeoutMs: 2500 })
+  assert.equal(long.text, "native pure reply")
+  assert.equal(long.outputTokens, 5)
+  mode = "silent"
+  await assert.rejects(run(prompt, { timeoutMs: 2500 }), { statusCode: 504, phase: "turn" })
   mode = "auth"
   await assert.rejects(run(prompt), { statusCode: 401 })
   mode = "failure"

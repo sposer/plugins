@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { configuredTimeout } from "./bridge-util.mjs"
 import { stageInputSteps } from "./input-steps.mjs"
 import { parseTuiInput, prepareTuiInput } from "./tui-input.mjs"
+import { plannerProgress } from "./tui-progress.mjs"
 import { TuiPty } from "./tui-pty.mjs"
 import { assertTranscriptExists, Transcript } from "./tui-transcript.mjs"
 import {
@@ -115,8 +116,8 @@ class LiveSession {
   }
 }
 
-// timeoutMs bounds the time a submitted turn may go without a new transcript
-// row; startup has its own shorter bounds. observer.waiting() is true while the
+// timeoutMs bounds a submitted turn's silence between transcript entries or
+// planner updates. Startup has shorter bounds. observer.waiting() is true while the
 // bridge holds one of this turn's tool calls for the client, which is not a
 // lack of progress. observer.progress receives the turn's token totals and call
 // count after new rows, observer.phase the "ready" and "submitted" milestones,
@@ -450,6 +451,7 @@ export async function runTui(agyPath, {
       await sleep(75)
     }
     limit(timeoutMs)
+    const plannerAdvanced = plannerProgress(brain, transcript.id, transcript.inputIndex, timeoutMs)
     observer.progress?.({ ...transcript.usage })
     check()
     for (;;) {
@@ -494,12 +496,10 @@ export async function runTui(agyPath, {
         return { ...result, conversation: kept }
       }
       await sleep(75)
-      if (observer.waiting?.()) limit(timeoutMs)
-      // Read before checking the bound, so a row written just before it counts.
-      if (await transcript.read()) {
-        limit(timeoutMs)
-        observer.progress?.({ ...transcript.usage })
-      }
+      // Check for progress before enforcing the deadline, including on the last poll.
+      const updated = await transcript.read()
+      if (updated || observer.waiting?.() || await plannerAdvanced(deadline)) limit(timeoutMs)
+      if (updated) observer.progress?.({ ...transcript.usage })
       check()
     }
   } catch (err) {

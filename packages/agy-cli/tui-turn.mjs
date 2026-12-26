@@ -39,7 +39,7 @@ import {
 export function maxProcs() {
   return positiveTimeout(process.env.AGY_BRIDGE_MAX_PROCS, 16)
 }
-// Longest time a native turn may go without a new transcript row, excluding
+// Longest time a turn may go without transcript or planner progress, excluding
 // time spent waiting for a client tool result.
 export const TURN_TIMEOUT_MS = positiveTimeout(process.env.AGY_BRIDGE_TURN_TIMEOUT_MS, 5 * 60 * 1000)
 // Longest time a native turn waits for one client tool result.

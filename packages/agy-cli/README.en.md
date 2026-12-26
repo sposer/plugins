@@ -190,9 +190,14 @@ extract the text another way.
   closing live process, and then evicts the turn whose client has held its tool
   call longest beyond 30 seconds. A later result follows the tool resumption
   rules above.
-- The turn timeout bounds how long a native turn may go without a new
-  transcript entry. Time spent waiting for a client tool result does not count;
-  each tool result has its own wait limit. agy has at most 30 seconds each to
+- The turn timeout limits inactivity, not total generation time. A new
+  transcript entry resets the timer. During long reasoning, growth of the
+  current turn's active model step also resets it, even before agy writes a
+  transcript entry. The plugin checks the conversation database read-only.
+  If it is unavailable or incompatible, only transcript updates count.
+  Terminal animations do not count. Time spent waiting for a client tool
+  result is excluded; each tool result has its own wait limit.
+- agy has at most 30 seconds each to
   start and to accept the prompt (HTTP 504 on timeout). A cold launch with
   client tools also waits for agy to finish loading the MCP tool catalog and,
   when startup logs show a pending post-login experiment refresh, for that
@@ -213,7 +218,7 @@ extract the text another way.
 |---|---|---|
 | `AGY_PATH` | PATH lookup | Path to the agy executable |
 | `AGY_BRIDGE_MAX_PROCS` | 16 | Shared maximum of active generation turns and idle live native processes |
-| `AGY_BRIDGE_TURN_TIMEOUT_MS` | 300000 | Longest time in milliseconds a native turn may go without a new transcript entry, excluding waits for tool results |
+| `AGY_BRIDGE_TURN_TIMEOUT_MS` | 300000 | Maximum inactivity in milliseconds during a native turn, excluding waits for tool results |
 | `AGY_BRIDGE_TOOL_TIMEOUT_MS` | 1800000 | Longest time in milliseconds a native turn waits for one client tool result |
 | `AGY_BRIDGE_TOOL_LIST_WAIT_MS` | 20000 | Longest time in milliseconds a cold launch with client tools waits for agy to finish MCP `tools/list` and any pending post-login experiment refresh |
 | `AGY_BRIDGE_MAX_CONVERSATIONS` | 256 | Shared retention limit for completed and completely recorded failed conversations. Each starts at about 1.3 MB on disk and grows with history; `0` disables cross-request resumption and live terminal reuse |

@@ -131,6 +131,7 @@ export class Transcript {
     this.#clientToolSteps = new Map()
     this.#passed = 0
     this.#matched = 0
+    this.inputIndex = undefined
     this.submitted = false
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, steps: 0, toolCalls: 0 }
   }
@@ -222,7 +223,10 @@ export class Transcript {
       const detail = departure(step.expected, expandTabs(typeof row.content === "string" ? row.content : ""))
       if (detail) throw Object.assign(tuiError("the native TUI transcript did not match the submitted turn"), { transcript: detail })
       this.#matched++
-      if (this.#matched === this.#requests.length) this.submitted = true
+      if (this.#matched === this.#requests.length) {
+        this.inputIndex = row.step_index
+        this.submitted = true
+      }
       return
     }
     if (!this.submitted) {
