@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { configuredTimeout } from "./bridge-util.mjs"
 import { stageInputSteps } from "./input-steps.mjs"
 import { parseTuiInput, prepareTuiInput } from "./tui-input.mjs"
-import { plannerProgress } from "./tui-progress.mjs"
+import { plannerProgress, POLL_MS } from "./tui-progress.mjs"
 import { TuiPty } from "./tui-pty.mjs"
 import { assertTranscriptExists, Transcript } from "./tui-transcript.mjs"
 import {
@@ -495,10 +495,14 @@ export async function runTui(agyPath, {
         kept = describe()
         return { ...result, conversation: kept }
       }
-      await sleep(75)
+      await sleep(POLL_MS)
       // Check for progress before enforcing the deadline, including on the last poll.
       const updated = await transcript.read()
-      if (updated || observer.waiting?.() || await plannerAdvanced(deadline)) limit(timeoutMs)
+      const waiting = observer.waiting?.()
+      const stream = observer.delta && transcript.submitted && !signal?.aborted && !transcript.result()
+        ? (idx, snapshot) => transcript.sample(idx, snapshot) : undefined
+      const advanced = !waiting && (stream || !updated) && await plannerAdvanced(deadline, stream)
+      if (updated || waiting || advanced) limit(timeoutMs)
       if (updated) observer.progress?.({ ...transcript.usage })
       check()
     }

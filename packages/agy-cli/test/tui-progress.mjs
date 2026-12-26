@@ -51,3 +51,25 @@ test("only a growing active planner after the matched input renews the turn", as
   assert.equal(await poll(), true) // next planner has its own high-water mark
   assert.equal(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get().busy, 0)
 })
+
+test("streaming decodes only supported planner fields and tolerates unreadable snapshots", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-planner-"))
+  await fs.mkdir(path.join(root, "conversations"))
+  const db = new Database(path.join(root, "conversations/current.db"))
+  t.after(async () => { db.close(); await fs.rm(root, { recursive: true, force: true }) })
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)")
+  const poll = plannerProgress(path.join(root, "brain"), "current", 4, 300_000)
+  const events = []
+  const update = async (idx, format, bytes) => {
+    db.run("INSERT OR REPLACE INTO steps VALUES (?, 15, 8, ?, ?)", [idx, format, Buffer.from(bytes)])
+    await poll(Infinity, (step, value) => events.push([step, value]))
+  }
+  // Step.20 { 1: 'x', 3: '想', 8: 'x' } with unrelated metadata.
+  const payload = [8, 15, 162, 1, 11, 10, 1, 120, 26, 3, 230, 131, 179, 66, 1, 120]
+  await update(4, 0, payload)
+  await update(5, 1, payload)
+  await update(6, 0, payload.slice(0, -1))
+  await update(6, 0, payload)
+  await update(6, 0, payload)
+  assert.deepEqual(events, [[6, { thinking: "想", text: "x" }]])
+})

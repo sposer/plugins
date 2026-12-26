@@ -113,7 +113,7 @@ export class TuiTurn {
     this.usage = zeroUsage()
     this.reported = zeroUsage()
     this.usageWaiters = new Set()
-    this.toolThinking = []
+    this.toolOutput = new Map()
     this.checkSubmitted = null
     this.submissionCheckSeen = false
     this.gateToolsUntilSubmitted = false
@@ -208,8 +208,8 @@ export class TuiTurn {
   // AGY writes a planner row before it sends that row's calls to MCP, but the
   // transcript is polled. Wait briefly so a tool_use response carries its step.
   async usageThrough(ordinal) {
-    // Rows are followed only once the transcript shows the submitted turn.
-    if (this.usage.toolCalls >= ordinal || this.phases.submitted_ms === undefined) return
+    // MCP can win the race with even the first USER_INPUT poll on a cold turn.
+    if (this.usage.toolCalls >= ordinal) return
     let done
     const reached = new Promise(resolve => { done = resolve })
     const waiter = () => { if (this.usage.toolCalls >= ordinal) done() }
@@ -271,6 +271,7 @@ export class TuiTurn {
         const port = this.tools.length ? await ensureControlServer() : null
         const mcp = this.tools.length ? { tools: this.tools, port, token: this.token } : undefined
         if (mcp) registerControlSession(this.token, this)
+        const turn = this
         const result = await runTui(agy, {
           ...options,
           signal,
@@ -278,7 +279,8 @@ export class TuiTurn {
           observer: {
             waiting: () => this.waiting(),
             progress: usage => this.progress(usage),
-            toolThinking: FORWARD_THINKING ? text => this.toolThinking.push(text) : undefined,
+            get delta() { return turn.delta },
+            toolOutput: (ordinal, output) => this.toolOutput.set(ordinal, output),
             toolReturned: ordinal => this.returnedTools.get(ordinal),
             toolRecorded: ordinal => { this.returnedTools.get(ordinal).recorded = true },
             phase: name => { this.phases[`${name}_ms`] = Date.now() - this.startedAt },

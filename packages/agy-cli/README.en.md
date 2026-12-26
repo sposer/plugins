@@ -163,10 +163,14 @@ back off for 10 minutes at first, doubling up to six hours.
 - **Images**: The plugin accepts inline base64 PNG, JPEG and WebP, not GIF or
   image URLs. agy receives images as clipboard attachments and places them
   after the text. The plugin marks each original image position by number.
-- **Streaming**: Streaming clients receive SSE. If agy records thinking for a
-  tool step, the plugin sends it with that step's first tool call rather than
-  waiting for the turn to end. Text and thinking come from completed transcript
-  entries, not token-by-token updates. The terminal may expand tabs to spaces.
+- **Streaming**: During generation the plugin polls agy's conversation database
+  read-only every 200 ms and sends new thinking and text over SSE. When both
+  grow in one sample, thinking comes first; the original interleaving is lost.
+  The completed transcript supplies any unsent suffix or the entire step if
+  the database is unavailable or incompatible. A tool preamble goes out with
+  the step's first client call. After streaming starts, a failure or a conflict
+  with already sent output ends the stream with an SSE `error`, not a replay
+  or a successful stop. The terminal may expand tabs to spaces.
 - **Structured output and assistant prefill**: Structured output uses prompt
   instructions, not a provider-enforced schema. A request ending in a text-only
   assistant message adds that text to the prompt for continuation rather than

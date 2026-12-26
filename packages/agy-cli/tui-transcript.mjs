@@ -73,9 +73,8 @@ function departure(expected, actual) {
   return null
 }
 
-// decision: read completed native transcript rows; not PTY repaint bytes
-// because edits and wrapping are not append-only model text. Revisit when AGY
-// exposes reply deltas before step completion (docs/decisions/001-native-agy-tool-routing.md).
+// Transcript rows own completion, step identity and usage. An active planner
+// may have already delivered a prefix of each channel (ADR-012).
 // Reads the rows AGY appends for the submitted turn, from the last read offset.
 // In a resumed conversation, the requests of its earlier turns are passed over.
 export class Transcript {
@@ -89,7 +88,8 @@ export class Transcript {
   #allowedToolCalls
   #observer
   #clientToolSteps
-  #thinkingThrough = 0
+  #outputThrough = 0
+  #active
   // Calls of AGY's own tools that AGY has not yet recorded as refused.
   #refusing = 0
   #reply
@@ -134,6 +134,35 @@ export class Transcript {
     this.inputIndex = undefined
     this.submitted = false
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, steps: 0, toolCalls: 0 }
+  }
+
+  // decision: append per channel, thinking first for simultaneous changes;
+  // not infer interleaving because the same planner bytes represent different
+  // part orders. Revisit when AGY persists ordered parts (ADR-012).
+  sample(index, snapshot) {
+    if (!this.submitted || index <= this.inputIndex || this.#carry || this.#reply) return
+    if (this.#active && this.#active.index !== index) return
+    const sent = this.#active ?? { index, thinking: "", text: "" }
+    for (const key of ["thinking", "text"]) {
+      const value = snapshot[key]
+      if (value.length <= sent[key].length || !value.startsWith(sent[key])) continue
+      if (this.#observer.delta?.(key, value.slice(sent[key].length))) {
+        sent[key] = value
+        this.#active = sent
+      }
+    }
+  }
+
+  #remaining(row) {
+    const output = { thinking: typeof row.thinking === "string" ? row.thinking : "",
+      text: typeof row.content === "string" ? row.content : "" }
+    const sent = this.#active
+    if (!sent || row.step_index < sent.index) return output
+    if (row.step_index !== sent.index || !output.thinking.startsWith(sent.thinking) || !output.text.startsWith(sent.text)) {
+      throw tuiError("the completed planner differs from its streamed output")
+    }
+    this.#active = undefined
+    return { thinking: output.thinking.slice(sent.thinking.length), text: output.text.slice(sent.text.length) }
   }
 
   // Requests in the conversation recorded so far.
@@ -283,18 +312,26 @@ export class Transcript {
       this.#refusing += row.tool_calls.length - clientCalls
       // DONE refers to the planner step, not the turn. The MCP request may still be waiting.
       this.#reply = undefined
-      if (!clientCalls) return
-      // One step's thinking belongs to its first call, even when AGY sends several.
+      if (!clientCalls) return this.#finishIntermediate(row)
+      // One preamble belongs to the first call, even when AGY sends several.
       const firstCall = this.usage.toolCalls + 1
       this.usage.toolCalls += clientCalls
-      if (firstCall > this.#thinkingThrough) {
-        this.#thinkingThrough = firstCall
-        if (typeof row.thinking === "string" && row.thinking) this.#observer.toolThinking?.(row.thinking)
+      if (firstCall > this.#outputThrough) {
+        this.#outputThrough = firstCall
+        this.#observer.toolOutput?.(firstCall, this.#remaining(row))
       }
       return
     }
-    if (!planner || typeof row.content !== "string" || !row.content.trim()) return
-    this.#reply = { text: row.content, thinking: typeof row.thinking === "string" ? row.thinking : "" }
+    if (!planner) return
+    if (typeof row.content !== "string" || !row.content.trim()) return this.#finishIntermediate(row)
+    this.#reply = this.#remaining(row)
+  }
+
+  // A planner can finish without ending this response, e.g. a refused local tool.
+  #finishIntermediate(row) {
+    if (!this.#active || this.#active.index !== row.step_index) return
+    const tail = this.#remaining(row)
+    for (const key of ["thinking", "text"]) if (tail[key]) this.#observer.delta?.(key, tail[key])
   }
 
   // The completed reply with the token totals of every step in the turn.

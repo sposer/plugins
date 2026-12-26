@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto"
+import { TuiReply } from "./tui-reply.mjs"
 import { childEnv } from "./platform.mjs"
 import { nativeSubmission } from "./native-submission.mjs"
 import { UnsupportedContent, configuredTimeout, jsonError } from "./bridge-util.mjs"
@@ -37,19 +37,6 @@ import {
   tuiCalls,
   tuiTurns,
 } from "./tui-turn.mjs"
-
-function sseEvent(event, data) {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
-}
-
-// The transcript has no upstream thinking signature.
-const THINKING_KEY = randomBytes(32)
-const THINKING_SIGNATURE_PREFIX = "agyb1."
-
-function thinkingSignature(sessionId, thinking) {
-  return THINKING_SIGNATURE_PREFIX +
-    createHmac("sha256", THINKING_KEY).update(String(sessionId) + "\n" + thinking).digest("base64url")
-}
 
 // replayCause names why a request that could have resumed a kept conversation
 // replays its history instead.
@@ -216,31 +203,33 @@ export async function tuiResponse(agy, body, selection, init, identity, replayCa
   }
 }
 
-async function tuiReply(turn, body, signal) {
-  try { return await tuiMessage(turn, body, signal) } finally { turn.reading = false }
+function tuiReply(turn, body, signal) {
+  const reply = new TuiReply(body, FORWARD_THINKING, () => {
+    // A client can cancel unread SSE frames after another request took over.
+    if (turn.requestBody === body) turn.end("client_cancelled")
+  })
+  // decision: keep the single terminal waiter attached through the response;
+  // not queue snapshots in next() because finish() discards unclaimed events.
+  if (body.stream !== false) turn.delta = (type, value) => reply.append(type, value)
+  tuiMessage(turn, body, signal, reply).then(() => reply.finish(), error => reply.fail(error))
+  return reply.ready.promise
 }
 
-async function tuiMessage(turn, body, signal) {
+async function tuiMessage(turn, body, signal, reply) {
   const { call, result = {}, error } = await turn.next(signal)
   let conversation = result.conversation
   try {
     if (error) throw error
     if (call) await turn.usageThrough(call.ordinal)
-    if (signal?.aborted) {
+    if (signal?.aborted || reply.cancelled) {
       turn.end("client_cancelled")
       throw Object.assign(new Error("agy bridge: the TUI turn was cancelled"), { statusCode: 499 })
     }
     // The turn ended while this call waited for its usage row; its MCP request is gone.
     if (call && turn.ended) throw turn.ended.error ?? Object.assign(new Error("agy bridge: the native TUI turn ended"), { statusCode: 502 })
-    const id = `msg_agy_${randomBytes(12).toString("hex")}`
-    const thoughts = turn.toolThinking.splice(0)
-    if (result.thinking) thoughts.push(result.thinking)
-    const thinking = FORWARD_THINKING && body.thinking?.type !== "disabled" ? thoughts.join("\n\n") : ""
-    const content = [
-      ...(thinking ? [{ type: "thinking", thinking, signature: thinkingSignature(id, thinking) }] : []),
-      ...(result.text ? [{ type: "text", text: result.text }] : []),
-      ...(call ? [call.block] : []),
-    ]
+    const output = call ? turn.toolOutput.get(call.ordinal) : result
+    if (call) turn.toolOutput.delete(call.ordinal)
+    const content = reply.complete(output, call?.block, turn.takeUsage(call ? turn.usage : result))
     if (call) turn.expose(call, body, content)
     // The client's next prompt follows this reply.
     if (conversation) {
@@ -252,39 +241,9 @@ async function tuiMessage(turn, body, signal) {
       conversation = undefined
       coolExcessHot(maxProcs() - tuiTurns.size)
     }
-    const steps = turn.takeUsage(call ? turn.usage : result)
-    // AGY 1.5.18 records no cache-write count for a step, so none is reported.
-    const usage = { input_tokens: steps.inputTokens, output_tokens: steps.outputTokens,
-      cache_read_input_tokens: steps.cacheReadTokens, cache_creation_input_tokens: 0 }
-    const message = { id, type: "message", role: "assistant", model: body.model, content,
-      stop_reason: call ? "tool_use" : "end_turn", stop_sequence: null, usage }
-    const headers = { "X-Magpie-Agy-Mode": "tui" }
-    if (body.stream === false) return Response.json(message, { headers })
-
-    const events = [sseEvent("message_start", { type: "message_start", message: {
-      ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 0 },
-    } })]
-    for (const [index, block] of content.entries()) {
-      let start, deltas
-      if (block.type === "tool_use") {
-        start = { ...block, input: {} }
-        deltas = [{ type: "input_json_delta", partial_json: JSON.stringify(block.input) }]
-      } else if (block.type === "thinking") {
-        start = { type: "thinking", thinking: "", signature: "" }
-        deltas = [{ type: "thinking_delta", thinking: block.thinking }, { type: "signature_delta", signature: block.signature }]
-      } else {
-        start = { type: "text", text: "" }
-        deltas = [{ type: "text_delta", text: block.text }]
-      }
-      events.push(sseEvent("content_block_start", { type: "content_block_start", index, content_block: start }))
-      for (const delta of deltas) events.push(sseEvent("content_block_delta", { type: "content_block_delta", index, delta }))
-      events.push(sseEvent("content_block_stop", { type: "content_block_stop", index }))
-    }
-    events.push(sseEvent("message_delta", { type: "message_delta",
-      delta: { stop_reason: message.stop_reason, stop_sequence: null }, usage }))
-    events.push(sseEvent("message_stop", { type: "message_stop" }))
-    return new Response(events.join(""), { headers: { ...headers, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } })
   } finally {
+    turn.delta = undefined
+    turn.reading = false
     if (conversation) dropConversation(conversation)
   }
 }

@@ -7,6 +7,7 @@ import { after, answerKept, request, waitAbort, withResult } from "./tui-fixture
 // Aggregate the split TUI suites under the existing agy-cli.test.mjs entry.
 import "./tui-retention.mjs"
 import "./tui-tool-return.mjs"
+import "./tui-stream.mjs"
 import "./tui-pending-handoff.mjs"
 import "./tui-recovery-tools.mjs"
 import "./tui-hot-lifecycle.mjs"

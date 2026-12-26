@@ -83,11 +83,11 @@ test("a planner step's thinking and usage go out once even if it requests two to
         observer.progress({ inputTokens, outputTokens, cacheReadTokens, steps: count, toolCalls })
       const read = path => kit.control({ token: mcp.token, kind: "call", name: mcp.tools[0].name, arguments: { path } })
       observer.phase("ready")
-      observer.phase("submitted")
       const call = read("lemon.txt")
-      // The MCP call can arrive before the polled transcript shows its planner step.
+      // A fast cold call can beat the first USER_INPUT poll as well as the planner.
       setTimeout(() => {
-        observer.toolThinking("compare the two files")
+        observer.phase("submitted")
+        observer.toolOutput(1, { thinking: "compare the two files", text: "Reading both files." })
         steps(10, 3, 4, 1, 2)
       }, 30)
       await call
@@ -100,9 +100,10 @@ test("a planner step's thinking and usage go out once even if it requests two to
   const initial = baseBody()
   const first = await readSse(await kit.request(initial))
   assert.equal(first.stopReason, "tool_use")
-  assert.deepEqual(first.content.map(block => block.type), ["thinking", "tool_use"])
+  assert.deepEqual(first.content.map(block => block.type), ["thinking", "text", "tool_use"])
   assert.equal(first.content[0].thinking, "compare the two files")
-  assert.equal(first.content[1].input.path, "lemon.txt")
+  assert.equal(first.content[1].text, "Reading both files.")
+  assert.equal(first.content[2].input.path, "lemon.txt")
   assert.deepEqual(first.usage, { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 4, cache_creation_input_tokens: 0 })
   const continued = withResult(initial, first.content, "lemon found")
   const second = await (await kit.request(continued)).json()

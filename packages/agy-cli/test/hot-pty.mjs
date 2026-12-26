@@ -552,7 +552,7 @@ test("hot reuse keeps the same PID without spawning or rewriting workspace, rese
       phase: name => phases.push(name),
       progress: usage => progress.push(usage),
       waiting: () => waiting,
-      toolThinking: text => toolThinking.push(text),
+      toolOutput: (_, output) => toolThinking.push(output.thinking),
       toolReturned: ordinal => (ordinal === 1 ? { isError: false } : undefined),
       toolRecorded: ordinal => toolRecorded.push(ordinal),
       submissionCheck: fn => { checkSubmitted = fn },

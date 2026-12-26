@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import fs from "node:fs/promises"
-import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -232,7 +231,6 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   const marker = path.join(dir, "private-file.txt")
   await fs.writeFile(marker, "do-not-read-private-reference")
   const nativePrompt = `${prompt}\nLiteral reference: @${marker}\n${"sample payload ".repeat(1600)}finish.`
-  const requests = []
   const witness = path.join(dir, "tool-ran")
   const tool = { name: "echo", description: "Return the fixture client result", inputSchema: {
     type: "object", properties: { value: { type: "string" } }, required: ["value"],
@@ -240,69 +238,20 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   const functionName = "mcp_bridge_echo"
   const argumentsFromModel = { value: "fixture argument" }
   const toolResult = "client-returned witness"
-  // No permission covers a question to the terminal user; unanswered, it would hold the PTY.
-  const question = { functionCall: { name: "ask_question", args: { questions: [{ options: ["red", "blue"], question: "Which one?" }] } } }
   // The calls the session's hook (default-agent.mjs) refused, as AGY told the model.
   const refused = request => request.contents.flatMap(turn => turn.parts)
     .filter(part => JSON.stringify(part.functionResponse?.response ?? "").includes("denied by pre-tool hook"))
     .map(part => part.functionResponse.name).sort()
-  let mode = "text"
-  const server = http.createServer(async (req, res) => {
-    const chunks = []
-    for await (const chunk of req) chunks.push(chunk)
-    const body = Buffer.concat(chunks).toString("utf8")
-    if (req.url.includes(`/models/${model}:`)) {
-      requests.push(body)
-      if (mode === "auth" || mode === "failure") {
-        const status = mode === "auth" ? 401 : 500
-        res.writeHead(status, { "Content-Type": "application/json" })
-        return res.end(JSON.stringify({ error: { code: status, status: status === 401 ? "UNAUTHENTICATED" : "INTERNAL", message: "fixture detail" } }))
-      }
-    }
-    const main = req.url.includes(`/models/${model}:`)
-    let parts = [{ text: "thinking fixture", thought: true }, { text: "native pure reply" }]
-    if (main && !body.includes('"functionResponse"')) {
-      if (mode === "tool") parts = [{ text: "not a final reply" }, { functionCall: { name: "run_command",
-        args: { CommandLine: `touch ${witness}`, toolSummary: "Create a test witness", WaitMsBeforeAsync: 500 } } }, question]
-      if (mode === "bridge") parts = [{ text: "thinking before tool", thought: true },
-        { text: "not a final reply" }, { functionCall: { name: functionName,
-          args: { ...argumentsFromModel, toolSummary: "Call the bridge fixture" } } }]
-    }
-    const reply = { candidates: [{ content: { parts, role: "model" }, finishReason: "STOP", index: 0 }], modelVersion: model,
-    usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5, cachedContentTokenCount: 2, totalTokenCount: 9 } }
-    res.writeHead(200, { "Content-Type": "text/event-stream" })
-    if (main && mode === "silent") {
-      res.flushHeaders()
-      await delay(4000)
-      if (res.destroyed) return
-    }
-    if (main && mode === "reasoning") {
-      // One planner spans two silence windows without completing a transcript row.
-      for (let i = 0; i < 14; i++) {
-        if (res.destroyed) return
-        const thought = { text: `step ${i} `, thought: true }
-        const chunk = { candidates: [{ content: { parts: [thought], role: "model" }, index: 0 }], modelVersion: model }
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`)
-        await delay(400)
-      }
-    }
-    if (main && mode === "bridge" && parts.some(part => part.functionCall)) {
-      // AGY records thoughts preceding a function call when the upstream writes them first.
-      const chunk = { candidates: [{ content: { parts: [parts.shift()], role: "model" }, index: 0 }], modelVersion: model }
-      res.write(`data: ${JSON.stringify(chunk)}\n\n`)
-      await delay(200)
-    }
-    res.end(`data: ${JSON.stringify(reply)}\n\n`)
-  })
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
-  t.after(() => { server.closeAllConnections(); server.close() })
+  const { gemini } = await import("./fixtures/gemini.mjs")
+  const upstream = await gemini(t, { model, witness, functionName, argumentsFromModel })
+  const { requests } = upstream
   const wrapper = path.join(dir, "agy fixture")
   const settings = { modelProvider: "gemini", customModelsConfig: { customModels: {
     [model]: { apiProvider: "gemini", modelName: model },
   } } }
   await fs.writeFile(wrapper, `#!/bin/sh\nexec ${shellQuote(realBin)} --settings ${shellQuote(JSON.stringify(settings))} "$@"\n`, { mode: 0o700 })
   const env = { PATH: process.env.PATH, AGY_CLI_DISABLE_AUTO_UPDATE: "true", GEMINI_API_KEY: "fixture-only",
-    GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${server.address().port}` }
+    GOOGLE_GEMINI_BASE_URL: upstream.url }
   const run = (prompt, options) => runTui(wrapper, { model, prompt, env, timeoutMs: 15_000, ...options })
   assert.deepEqual(await run(nativePrompt), {
     text: "native pure reply", thinking: "thinking fixture", inputTokens: 2, outputTokens: 5, cacheReadTokens: 2,
@@ -310,15 +259,15 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   const modelText = requests.flatMap(body => JSON.parse(body).contents.flatMap(turn => turn.parts.map(part => part.text ?? "")))
   assert.ok(modelText.some(text => text.startsWith(`<USER_REQUEST>\n${nativePrompt}\n</USER_REQUEST>`)))
   assert.ok(modelText.every(text => !text.includes("do-not-read-private-reference")))
-  mode = "reasoning"
+  upstream.mode = "reasoning"
   const long = await run(prompt, { timeoutMs: 2500 })
   assert.equal(long.text, "native pure reply")
   assert.equal(long.outputTokens, 5)
-  mode = "silent"
+  upstream.mode = "silent"
   await assert.rejects(run(prompt, { timeoutMs: 2500 }), { statusCode: 504, phase: "turn" })
-  mode = "auth"
+  upstream.mode = "auth"
   await assert.rejects(run(prompt), { statusCode: 401 })
-  mode = "failure"
+  upstream.mode = "failure"
   let retained
   t.after(() => retained && fs.rm(retained.directory, { recursive: true, force: true }))
   for (const text of ["First denied request.", "Second denied request."]) {
@@ -331,14 +280,14 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
     })
   }
   assert.equal(retained.inputs, 2)
-  mode = "text"
+  upstream.mode = "text"
   requests.length = 0
   assert.equal((await run("Recover both denied requests.", { resume: retained })).text, "native pure reply")
   assert.equal(requests.length, 1)
   assert.equal(requests[0].split("First denied request.").length, 2)
   assert.equal(requests[0].split("Second denied request.").length, 2)
   // Default-agent fallback offers AGY's own tools; the hook refuses each call before it runs and the model goes on.
-  mode = "tool"
+  upstream.mode = "tool"
   requests.length = 0
   assert.equal((await run(prompt, { agent: null })).text, "native pure reply")
   await assert.rejects(fs.stat(witness), { code: "ENOENT" })
@@ -360,7 +309,7 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   t.after(async () => { while (await coolLeastRecentlyUsedHot()) { /* release fixture PTYs */ } })
   const auth = await (await AntigravityBridgePlugin()).auth.loader()
   const request = body => auth.fetch("agy://local/v1/messages", { method: "POST", body: JSON.stringify(body) })
-  mode = "bridge"
+  upstream.mode = "bridge"
   requests.length = 0
   const imageData = [
     "iVBORw0KGgoAAAANSUhEUgAAAAUAAAADCAIAAADUVFKvAAAADklEQVR4nGPQQAUMBPgAqPAHCQ3QRlkAAAAASUVORK5CYII=",
@@ -373,13 +322,31 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
     { type: "text", text: prompt + "\n" }, image(imageData[0]),
     { type: "text", text: " then " }, image(imageData[1]),
   ] }] }
-  const first = await request(initial)
+  const first = await request({ ...initial, stream: true })
   assert.equal(first.status, 200)
   assert.equal(first.headers.get("X-Magpie-Agy-Mode"), "tui")
-  const reply = await first.json()
-  assert.equal(reply.stop_reason, "tool_use")
+  const { readSse } = await import("./testkit.mjs")
+  const [preview, complete] = first.body.tee()
+  const reader = preview.getReader()
+  let early = ""
+  try {
+    while (!early.includes("not a final reply")) {
+      const { done, value } = await reader.read()
+      if (done) break
+      early += Buffer.from(value).toString()
+    }
+    assert.equal(upstream.toolSent, false)
+    assert.match(early, /thinking before tool/)
+    assert.match(early, /not a final reply/)
+  } finally {
+    upstream.releaseTool()
+    void reader.cancel()
+  }
+  const reply = await readSse(new Response(complete))
+  assert.equal(reply.stopReason, "tool_use")
   assert.deepEqual(reply.content.map(({ id, signature, ...block }) => block), [
     { type: "thinking", thinking: "thinking before tool" },
+    { type: "text", text: "not a final reply" },
     { type: "tool_use", name: tool.name, input: argumentsFromModel },
   ])
   await delay(350)
@@ -438,7 +405,7 @@ test("real Antigravity PTY carries images, resumes the original turn after a cli
   assert.equal((await errFinish.json()).stop_reason, "end_turn")
   assert.equal(requests.length, 2)
 
-  mode = "text"
+  upstream.mode = "text"
   requests.length = 0
   const chunk = "abcdefghij 甲乙丙丁 😀\n"
   const largeLines = Math.ceil(415_371 / Buffer.byteLength(chunk))
@@ -495,7 +462,7 @@ test("Transcript reads incremental UTF-8 rows, tracks client tool steps, handles
   const returned = new Map([[1, { isError: false }], [2, { isError: true }]])
   const allowed = new Set([bridgeModelName("echo")])
   const transcript = new Transcript(brain, "Run\ttool", allowed, {
-    toolThinking: text => thinking.push(text),
+    toolOutput: (_, output) => thinking.push(output.thinking),
     toolReturned: ordinal => returned.get(ordinal),
     toolRecorded: ordinal => recorded.push(ordinal),
   })

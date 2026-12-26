@@ -21,6 +21,7 @@
     "kept-conversations.mjs",
     "native-submission.mjs",
     "tui-routing.mjs",
+    "tui-reply.mjs",
     "tui-turn.mjs",
     "tui.mjs",
     "tui-progress.mjs",
@@ -80,6 +81,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@bufbuild/protobuf": "2.10.2",
     "oauth4webapi": "3.8.8"
   },
   "engines": {
